@@ -290,8 +290,8 @@ const routes: RouteConfig[] = [
   },
   {
     path: '/download',
-    title: 'Download Vighnaghna — Official Release Package (v1.0.2)',
-    description: 'Download the official open-source Vighnaghna WordPress anti-spam plugin package (v1.0.2). SHA-256 verified, GPL-2.0+ licensed, zero external dependencies.',
+    title: 'Download Vighnaghna — Official Release Package (v1.0.6)',
+    description: 'Download the official open-source Vighnaghna WordPress anti-spam plugin package (v1.0.6). GPL-2.0+ licensed, with local verification by default.',
     ogType: 'website',
     schema: {
       '@context': 'https://schema.org',

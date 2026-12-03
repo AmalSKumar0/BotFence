@@ -52,6 +52,13 @@ class Captcha_Engine {
 	protected Logger $logger;
 
 	/**
+	 * Cloudflare Turnstile instance.
+	 *
+	 * @var Turnstile
+	 */
+	protected Turnstile $turnstile;
+
+	/**
 	 * Complete diagnostic lifecycle trace for the most recent verification.
 	 *
 	 * @var array<string, mixed>|null
@@ -66,19 +73,22 @@ class Captcha_Engine {
 	 * @param Rate_Limiter|null  $rate_limiter  Rate limiter.
 	 * @param Risk_Engine|null   $risk_engine   Risk engine.
 	 * @param Logger|null        $logger        Logger.
+	 * @param Turnstile|null     $turnstile     Turnstile.
 	 */
 	public function __construct(
 		?Token_Manager $token_manager = null,
 		?Honeypot $honeypot = null,
 		?Rate_Limiter $rate_limiter = null,
 		?Risk_Engine $risk_engine = null,
-		?Logger $logger = null
+		?Logger $logger = null,
+		?Turnstile $turnstile = null
 	) {
 		$this->token_manager = $token_manager ?? new Token_Manager();
 		$this->honeypot      = $honeypot ?? new Honeypot();
 		$this->rate_limiter  = $rate_limiter ?? new Rate_Limiter();
 		$this->risk_engine   = $risk_engine ?? new Risk_Engine();
 		$this->logger        = $logger ?? new Logger();
+		$this->turnstile     = $turnstile ?? new Turnstile( $this->token_manager );
 	}
 
 	/**
@@ -148,10 +158,23 @@ class Captcha_Engine {
 			$telemetry = $telemetry_raw;
 		}
 
-		// 2. Honeypot Check (with telemetry-informed autofill discrimination).
+		// Distinct interaction duration reported by browser telemetry (nullable).
+		$interaction_duration = null;
+		if ( isset( $telemetry['elapsed_time'] ) && is_numeric( $telemetry['elapsed_time'] ) ) {
+			$interaction_duration = (float) $telemetry['elapsed_time'];
+		}
+
+		$interaction_ms = null;
+		if ( isset( $telemetry['duration_ms'] ) && is_numeric( $telemetry['duration_ms'] ) ) {
+			$interaction_ms = (int) round( (float) $telemetry['duration_ms'] );
+		} elseif ( null !== $interaction_duration ) {
+			$interaction_ms = (int) round( $interaction_duration * 1000 );
+		}
+
+		// 2. Honeypot Check (client-controlled telemetry cannot bypass trap).
 		$hp_result = $this->honeypot->check_submission( $submission_data, $telemetry );
 
-		// 3. Cryptographic Token & Verified Server-Side Timing Check.
+		// 3. Cryptographic Token & Server-Side Timing Check.
 		$possible_token_keys = array(
 			'vighnaghna_token',
 			'_vighnaghna_token',
@@ -164,34 +187,33 @@ class Captcha_Engine {
 		$raw_token           = '';
 		foreach ( $possible_token_keys as $k ) {
 			if ( ! empty( $submission_data[ $k ] ) ) {
-				$raw_token = (string) $submission_data[ $k ];
+				$raw_token = is_string( $submission_data[ $k ] ) ? $submission_data[ $k ] : '';
 				break;
 			}
 		}
 
 		$token_res = $this->token_manager->validate_token( $raw_token, $form_id, $client_ip );
 
-		// Server-side verified duration and timing validation.
-		// Never trust client-provided duration; verified duration is calculated from the cryptographically signed token timestamp.
-		$verified_duration_ms = null;
-		$timing_status        = $token_res['timing_status'] ?? ( $token_res['status'] ?? 'missing' );
+		// Server-side signed-token age in seconds and duration in milliseconds.
+		$token_age            = isset( $token_res['age'] ) ? (float) $token_res['age'] : null;
+		$verified_duration_ms = $token_res['duration_ms'] ?? null;
+		$timing_status        = $token_res['timing_status'] ?? ( $token_res['status'] ?? 'unknown' );
 
-		if ( $token_res['is_valid'] && isset( $token_res['duration_ms'] ) ) {
-			$verified_duration_ms = $token_res['duration_ms'];
-			if ( $verified_duration_ms < 0 ) {
-				$timing_status = 'negative_duration';
+		if ( $token_res['is_valid'] ) {
+			if ( null !== $interaction_ms ) {
+				$timing_status = ( $interaction_ms < 0 ) ? 'negative_duration' : 'valid';
+			} elseif ( null !== $verified_duration_ms ) {
+				$timing_status = ( $verified_duration_ms < 0 ) ? 'negative_duration' : 'valid';
 			} else {
-				$timing_status = 'valid';
-			}
-		} elseif ( in_array( $token_res['status'], array( 'future_timestamp', 'negative_duration', 'tampered', 'malformed', 'missing', 'expired' ), true ) ) {
-			$timing_status = $token_res['status'];
-			if ( isset( $token_res['duration_ms'] ) ) {
-				$verified_duration_ms = $token_res['duration_ms'];
+				$timing_status = 'missing';
 			}
 		}
 
-		// Elapsed time in seconds with millisecond precision.
-		$elapsed_time = null !== $verified_duration_ms ? (float) ( $verified_duration_ms / 1000.0 ) : 0.0;
+		$effective_duration_ms = $interaction_ms ?? $verified_duration_ms;
+		if ( null !== $interaction_ms && null !== $verified_duration_ms ) {
+			$effective_duration_ms = min( $interaction_ms, $verified_duration_ms );
+		}
+		$elapsed_time          = null !== $interaction_duration ? $interaction_duration : ( null !== $verified_duration_ms ? (float) ( $verified_duration_ms / 1000.0 ) : null );
 
 		// 4. Content Analysis (Excessive URLs & Duplicate Message).
 		$text_fields = $this->extract_text_content( $submission_data );
@@ -209,23 +231,52 @@ class Captcha_Engine {
 			$rate_res = $this->rate_limiter->check_submission( $form_id, $text_fields, $client_ip );
 		}
 
-		// 6. Check for Adaptive / Fallback Challenge Solution.
+		// 6. Cloudflare Turnstile Verification.
+		// Runs after cheap local checks (honeypot, token validity, rate limiter).
+		$possible_turnstile_keys = array(
+			'cf-turnstile-response',
+			'vighnaghna_turnstile_response',
+			'botfence_turnstile_response',
+			'kl_turnstile_response',
+		);
+		$turnstile_token         = '';
+		foreach ( $possible_turnstile_keys as $ttk ) {
+			if ( ! empty( $submission_data[ $ttk ] ) ) {
+				$turnstile_token = is_string( $submission_data[ $ttk ] ) ? $submission_data[ $ttk ] : '';
+				break;
+			}
+		}
+
+		$turnstile_res = array(
+			'success'       => true,
+			'status'        => 'disabled',
+			'error_message' => '',
+			'error_codes'   => array(),
+			'hostname'      => '',
+			'action'        => '',
+		);
+
+		if ( $this->turnstile->is_enabled() ) {
+			$turnstile_res = $this->turnstile->verify( $turnstile_token, $client_ip, $form_id );
+		}
+
+		// 7. Check for Adaptive / Fallback Challenge Solution.
 		$challenge_solved = false;
-		$challenge_token  = (string) ( $submission_data['vighnaghna_challenge_token'] ?? $submission_data['botfence_challenge_token'] ?? $submission_data['kl_challenge_token'] ?? '' );
-		$challenge_answer = (string) ( $submission_data['vighnaghna_challenge_answer'] ?? $submission_data['botfence_challenge_answer'] ?? $submission_data['kl_challenge_answer'] ?? '' );
-		if ( ! empty( $challenge_token ) && ! empty( $challenge_answer ) ) {
+		$challenge_token  = $submission_data['vighnaghna_challenge_token'] ?? $submission_data['botfence_challenge_token'] ?? $submission_data['kl_challenge_token'] ?? '';
+		$challenge_answer = $submission_data['vighnaghna_challenge_answer'] ?? $submission_data['botfence_challenge_answer'] ?? $submission_data['kl_challenge_answer'] ?? '';
+		if ( is_string( $challenge_token ) && is_scalar( $challenge_answer ) && '' !== (string) $challenge_answer ) {
 			if ( $this->verify_adaptive_challenge( $challenge_token, $challenge_answer, $form_id ) ) {
 				$challenge_solved = true;
 			}
 		}
 
-		// 7. Assemble context for Risk Engine.
+		// 8. Assemble context for Risk Engine.
 		$context = array(
 			'honeypot_triggered'   => $hp_result['triggered'],
 			'honeypot_field'       => $hp_result['field'],
 			'token_status'         => $token_res['status'],
-			'token_age'            => $token_res['age'],
-			'duration_ms'          => $verified_duration_ms,
+			'token_age'            => $token_age,
+			'duration_ms'          => $effective_duration_ms,
 			'verified_duration_ms' => $verified_duration_ms,
 			'timing_status'        => $timing_status,
 			'elapsed_time'         => $elapsed_time,
@@ -236,25 +287,48 @@ class Captcha_Engine {
 			'url_count'            => $url_count,
 			'telemetry'            => $telemetry,
 			'text_length'          => strlen( $text_fields ),
+			'turnstile_status'     => $turnstile_res['status'],
+			'turnstile_strict'     => $this->turnstile->is_strict(),
 		);
 
-		// 8. Calculate Risk Score.
+		// 9. Calculate Risk Score.
 		$evaluation = $this->risk_engine->evaluate( $context );
 
-		// If adaptive challenge was successfully solved, allow if score was in challenge risk range.
-		if ( $challenge_solved && 'challenge' === $evaluation['action'] ) {
+		// Adaptive challenge can NEVER convert a hard-block failure into allow.
+		$is_hard_blocked = (
+			$hp_result['triggered'] ||
+			! $token_res['is_valid'] ||
+			$rate_res['rate_exceeded'] ||
+			$rate_res['is_quarantined'] ||
+			( $this->turnstile->is_enabled() && $this->turnstile->is_strict() && 'pass' !== $turnstile_res['status'] )
+		);
+
+		if ( $challenge_solved && 'challenge' === $evaluation['action'] && ! $is_hard_blocked ) {
 			$evaluation['action']  = 'allow';
 			$evaluation['is_spam'] = false;
 		}
 
-		// Distinct error messaging for expired tokens vs. malicious bot spam.
+		// Distinct error messaging for expired tokens vs. malicious bot spam vs. Turnstile failures.
 		$error_message = '';
 		if ( 'expired' === $token_res['status'] && ! $hp_result['triggered'] ) {
 			$error_message = __( 'Your form session has expired. Please refresh the page and try again.', 'vighnaghna' );
+		} elseif ( 'unconfigured' === $turnstile_res['status'] && $this->turnstile->is_strict() ) {
+			$error_message = $turnstile_res['error_message'];
+		} elseif ( $this->turnstile->is_enabled() && $this->turnstile->is_strict() && 'pass' !== $turnstile_res['status'] ) {
+			$error_message = __( 'Cloudflare Turnstile verification failed. Please complete the security check and try again.', 'vighnaghna' );
 		} elseif ( 'block' === $evaluation['action'] ) {
 			$error_message = __( 'Your submission was flagged as potential spam. If you believe this is an error, please try again or contact the site administrator.', 'vighnaghna' );
 		} elseif ( 'challenge' === $evaluation['action'] ) {
 			$error_message = __( 'Additional human verification is required before your submission can be accepted.', 'vighnaghna' );
+		}
+
+		// Determine mail-eligibility status (including moderation-before-email mode).
+		$moderation_mode = (bool) ( get_option( 'vighnaghna_moderation_mode' ) ?: get_option( 'botfence_moderation_mode' ) ?: 0 );
+		$mail_status     = 'sent';
+		if ( 'allow' === $evaluation['action'] ) {
+			$mail_status = $moderation_mode ? 'held' : 'sent';
+		} else {
+			$mail_status = 'blocked';
 		}
 
 		// Record complete submission lifecycle trace for diagnostic logging without logging PII.
@@ -262,40 +336,47 @@ class Captcha_Engine {
 			'form_id'                  => $form_id,
 			'form_type'                => $form_type,
 			'token_status'             => $token_res['status'],
-			'token_age'                => $token_res['age'],
-			'duration_ms'              => $verified_duration_ms,
+			'token_age'                => $token_age,
+			'duration_ms'              => $effective_duration_ms,
+			'interaction_duration'     => $interaction_duration,
 			'timing_status'            => $timing_status,
 			'is_token_expired'         => 'expired' === $token_res['status'],
 			'is_token_replayed'        => 'replayed' === $token_res['status'],
 			'honeypot_triggered'       => $hp_result['triggered'],
 			'honeypot_autofill'        => ! empty( $hp_result['autofill_detected'] ),
 			'telemetry_validated'      => ! empty( $telemetry ),
-			'elapsed_time'             => $elapsed_time,
+			'elapsed_time'             => $interaction_duration,
 			'risk_score'               => $evaluation['score'],
 			'challenge_solved'         => $challenge_solved,
 			'rate_limit_exceeded'      => $rate_res['rate_exceeded'],
 			'is_quarantined'           => $rate_res['is_quarantined'],
+			'turnstile_result'         => $turnstile_res['status'],
+			'mail_status'              => $mail_status,
 			'security_decision'        => $evaluation['action'],
 			'is_valid'                 => ( 'allow' === $evaluation['action'] ),
 			'other_plugin_aborted'     => false,
 		);
 
-		// 9. Log the verification attempt (skip simulation to avoid skewing real analytics).
+		// 10. Log the verification attempt (skip simulation to avoid skewing real analytics).
 		if ( 'test_simulation' !== $form_type ) {
 			$user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
 
 			$this->logger->log(
 				array(
-					'form_type'       => $form_type,
-					'form_id'         => $form_id,
-					'risk_score'      => $evaluation['score'],
-					'action_taken'    => $evaluation['action'],
-					'reasons'         => $evaluation['signals'],
-					'ip_hash'         => $ip_hash,
-					'masked_ip'       => $masked_ip,
-					'user_agent'      => $user_agent,
-					'submission_time' => $elapsed_time,
-					'is_spam'         => $evaluation['is_spam'],
+					'form_type'        => $form_type,
+					'form_id'          => $form_id,
+					'risk_score'       => $evaluation['score'],
+					'action_taken'     => $evaluation['action'],
+					'reasons'          => $evaluation['signals'],
+					'ip_hash'          => $ip_hash,
+					'masked_ip'        => $masked_ip,
+					'user_agent'       => $user_agent,
+					'submission_time'  => $interaction_duration, // nullable
+					'token_age'        => $token_age,            // nullable
+					'timing_status'    => $timing_status,
+					'turnstile_result' => $turnstile_res['status'],
+					'mail_status'      => $mail_status,
+					'is_spam'          => $evaluation['is_spam'],
 				)
 			);
 		}
@@ -351,6 +432,9 @@ class Captcha_Engine {
 		$text_parts = array();
 		$skip_keys  = array(
 			'_wpnonce',
+			'cf-turnstile-response',
+			'_botfence_token',
+			'_botfence_telemetry',
 			'action',
 			'vighnaghna_token',
 			'_vighnaghna_token',
@@ -552,6 +636,15 @@ class Captcha_Engine {
 	 */
 	public function get_logger(): Logger {
 		return $this->logger;
+	}
+
+	/**
+	 * Getter for Cloudflare Turnstile.
+	 *
+	 * @return Turnstile
+	 */
+	public function get_turnstile(): Turnstile {
+		return $this->turnstile;
 	}
 }
 

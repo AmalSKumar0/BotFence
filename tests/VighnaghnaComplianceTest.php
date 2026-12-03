@@ -553,7 +553,7 @@ class VighnaghnaComplianceTest extends TestCase {
 		$readme_min_php  = $rm_req_php[1] ?? '';
 
 		// 4. Parity assertions
-		$this->assertSame( '1.0.2', $php_version );
+		$this->assertSame( VIGHNAGHNA_VERSION, $php_version );
 		$this->assertSame( $php_version, $readme_version, 'Version in vighnaghna.php must match Stable tag in readme.txt' );
 
 		$this->assertSame( '6.0', $php_at_least );
@@ -1097,7 +1097,8 @@ class VighnaghnaComplianceTest extends TestCase {
 		$token_manager = new Token_Manager();
 		$wpdb->used_tokens_table      = array();
 		$wpdb->mock_table_like_result = 'wp_vighnaghna_used_tokens_temp'; // Similarly named table
-		$token_manager->consume_token_atomically( 'hash123', 'form1', gmdate( 'Y-m-d H:i:s' ), gmdate( 'Y-m-d H:i:s', time() + 300 ) );
+		$consumed = $token_manager->consume_token_atomically( 'hash123', 'form1', gmdate( 'Y-m-d H:i:s' ), gmdate( 'Y-m-d H:i:s', time() + 300 ) );
+		$this->assertFalse( $consumed );
 		$this->assertArrayNotHasKey( 'hash123', $wpdb->used_tokens_table, 'Database table must NOT be used when only similarly named table exists' );
 
 		// 4. Test logger stats only uses exact table match

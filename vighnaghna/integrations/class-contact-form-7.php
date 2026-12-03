@@ -74,12 +74,6 @@ class Contact_Form_7 extends Abstract_Form_Adapter {
 	 * @return string Form identifier.
 	 */
 	public function get_cf7_form_id( $submission_or_form = null ): string {
-		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- CF7 pipeline handles submission nonces.
-		if ( ! empty( $_POST['_wpcf7'] ) ) {
-			// phpcs:ignore WordPress.Security.NonceVerification.Missing
-			return sanitize_key( (string) wp_unslash( $_POST['_wpcf7'] ) );
-		}
-
 		if ( is_object( $submission_or_form ) ) {
 			if ( method_exists( $submission_or_form, 'id' ) ) {
 				$fid = (string) $submission_or_form->id();
@@ -121,18 +115,23 @@ class Contact_Form_7 extends Abstract_Form_Adapter {
 			}
 		}
 
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- CF7 pipeline handles submission nonces.
+		if ( isset( $_POST['_wpcf7'] ) && is_scalar( $_POST['_wpcf7'] ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Missing
+			return sanitize_key( (string) wp_unslash( $_POST['_wpcf7'] ) );
+		}
+
 		return '';
 	}
 
 	/**
-	 * Injects anti-spam fields into CF7 forms.
+	 * Injects anti-spam fields and Turnstile widget into CF7 forms.
 	 *
 	 * @param string $elements Form HTML.
 	 * @return string Modified HTML.
 	 */
 	public function filter_form_elements( string $elements ): string {
-		$form_id = $this->get_cf7_form_id();
-		return $elements . $this->render_fields( $form_id );
+		return $elements . $this->render_fields( $this->get_cf7_form_id() );
 	}
 
 	/**
@@ -164,6 +163,7 @@ class Contact_Form_7 extends Abstract_Form_Adapter {
 
 	/**
 	 * Skips mail delivery cleanly if flagged as spam without marking status as aborted.
+	 * Also enforces moderation mode (holding email delivery pending review).
 	 *
 	 * @param bool  $skip_mail    Current skip_mail status.
 	 * @param mixed $contact_form WPCF7_ContactForm instance.
@@ -171,6 +171,14 @@ class Contact_Form_7 extends Abstract_Form_Adapter {
 	 */
 	public function filter_skip_mail( bool $skip_mail, $contact_form = null ): bool {
 		if ( $skip_mail ) {
+			return true;
+		}
+
+		$moderation_mode = (bool) get_option( 'vighnaghna_moderation_mode', false );
+		if ( ! $moderation_mode ) {
+			$moderation_mode = (bool) get_option( 'botfence_moderation_mode', false );
+		}
+		if ( $moderation_mode ) {
 			return true;
 		}
 
@@ -190,13 +198,25 @@ class Contact_Form_7 extends Abstract_Form_Adapter {
 	/**
 	 * Pre-send mail handler.
 	 *
-	 * Ensures mail is skipped if flagged, but NEVER sets $abort = true to prevent
+	 * Ensures mail is skipped if flagged or in moderation mode, but NEVER sets $abort = true to prevent
 	 * Contact Form 7 from triggering the 'aborted' status error ("Sending mail has been aborted.").
 	 *
 	 * @param mixed $contact_form WPCF7_ContactForm instance.
 	 * @param bool  $abort        Abort flag passed by reference (must remain false for spam).
 	 */
 	public function action_before_send_mail( $contact_form, &$abort = false ): void {
+		$moderation_mode = (bool) get_option( 'vighnaghna_moderation_mode', false );
+		if ( ! $moderation_mode ) {
+			$moderation_mode = (bool) get_option( 'botfence_moderation_mode', false );
+		}
+
+		if ( $moderation_mode ) {
+			if ( is_object( $contact_form ) && property_exists( $contact_form, 'skip_mail' ) ) {
+				$contact_form->skip_mail = true;
+			}
+			return;
+		}
+
 		$form_id   = $this->get_cf7_form_id( $contact_form );
 		$post_data = ! empty( $_POST ) ? wp_unslash( $_POST ) : array(); // phpcs:ignore WordPress.Security.NonceVerification.Missing
 		if ( is_object( $contact_form ) && method_exists( $contact_form, 'get_posted_data' ) ) {

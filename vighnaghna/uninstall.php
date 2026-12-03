@@ -65,6 +65,7 @@ function vighnaghna_uninstall(): void {
 		'trusted_proxy_ips',
 		'excluded_forms',
 		'migrated_from_legacy',
+		'schema_version',
 	);
 
 	foreach ( $base_keys as $key ) {

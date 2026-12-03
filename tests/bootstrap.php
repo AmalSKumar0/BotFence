@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'VIGHNAGHNA_VERSION' ) ) {
-	define( 'VIGHNAGHNA_VERSION', '1.0.2' );
+	define( 'VIGHNAGHNA_VERSION', '1.0.6' );
 }
 if ( ! defined( 'VIGHNAGHNA_FILE' ) ) {
 	define( 'VIGHNAGHNA_FILE', ABSPATH . 'vighnaghna.php' );
@@ -522,6 +522,57 @@ class WP_Error {
 
 function is_wp_error( $thing ) {
 	return ( $thing instanceof WP_Error );
+}
+
+global $wp_test_http_responses;
+$wp_test_http_responses = array();
+
+if ( ! function_exists( 'wp_remote_post' ) ) {
+	function wp_remote_post( $url, $args = array() ) {
+		global $wp_test_http_responses;
+		if ( isset( $wp_test_http_responses[ $url ] ) ) {
+			$resp = $wp_test_http_responses[ $url ];
+			if ( is_callable( $resp ) ) {
+				return call_user_func( $resp, $url, $args );
+			}
+			return $resp;
+		}
+		if ( isset( $wp_test_http_responses['default'] ) ) {
+			$resp = $wp_test_http_responses['default'];
+			if ( is_callable( $resp ) ) {
+				return call_user_func( $resp, $url, $args );
+			}
+			return $resp;
+		}
+		return array(
+			'response' => array( 'code' => 200, 'message' => 'OK' ),
+			'body'     => (string) json_encode( array( 'success' => true ) ),
+		);
+	}
+}
+
+if ( ! function_exists( 'wp_remote_get' ) ) {
+	function wp_remote_get( $url, $args = array() ) {
+		return wp_remote_post( $url, $args );
+	}
+}
+
+if ( ! function_exists( 'wp_remote_retrieve_response_code' ) ) {
+	function wp_remote_retrieve_response_code( $response ) {
+		if ( is_wp_error( $response ) || ! is_array( $response ) || ! isset( $response['response']['code'] ) ) {
+			return '';
+		}
+		return (int) $response['response']['code'];
+	}
+}
+
+if ( ! function_exists( 'wp_remote_retrieve_body' ) ) {
+	function wp_remote_retrieve_body( $response ) {
+		if ( is_wp_error( $response ) || ! is_array( $response ) || ! isset( $response['body'] ) ) {
+			return '';
+		}
+		return (string) $response['body'];
+	}
 }
 
 /**

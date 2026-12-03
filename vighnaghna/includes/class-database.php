@@ -16,6 +16,22 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 class Database {
 
+	private const SCHEMA_VERSION = 2;
+
+	/**
+	 * Upgrades active installations and records the version only after success.
+	 */
+	public static function maybe_upgrade(): void {
+		if ( (int) get_option( 'vighnaghna_schema_version' ) >= self::SCHEMA_VERSION ) {
+			return;
+		}
+
+		$result = self::create_tables();
+		if ( $result['success'] ) {
+			update_option( 'vighnaghna_schema_version', self::SCHEMA_VERSION );
+		}
+	}
+
 	/**
 	 * Returns the logs table name with WordPress prefix.
 	 *
@@ -94,12 +110,17 @@ class Database {
 				ip_hash varchar(64) NOT NULL DEFAULT '',
 				masked_ip varchar(64) NOT NULL DEFAULT '',
 				user_agent varchar(255) NOT NULL DEFAULT '',
-				submission_time float NOT NULL DEFAULT 0,
+				submission_time float NULL DEFAULT NULL,
+				token_age float NULL DEFAULT NULL,
+				timing_status varchar(32) NOT NULL DEFAULT 'unknown',
+				turnstile_result varchar(32) NOT NULL DEFAULT 'disabled',
+				mail_status varchar(32) NOT NULL DEFAULT 'sent',
 				is_spam tinyint(1) NOT NULL DEFAULT 0,
 				PRIMARY KEY  (id),
 				KEY created_at (created_at),
 				KEY form_type (form_type),
 				KEY action_taken (action_taken),
+				KEY timing_status (timing_status),
 				KEY is_spam (is_spam)
 			) {$charset_collate};";
 
@@ -129,10 +150,41 @@ class Database {
 			}
 
 			if ( function_exists( 'dbDelta' ) ) {
-				$wpdb->last_error = '';
-				dbDelta( $sql_logs );
-				dbDelta( $sql_rates );
-				dbDelta( $sql_tokens );
+				foreach ( array( $sql_logs, $sql_rates, $sql_tokens ) as $schema ) {
+					$wpdb->last_error = '';
+					dbDelta( $schema );
+					if ( ! empty( $wpdb->last_error ) ) {
+						$result['errors'][] = 'Database table creation error: ' . $wpdb->last_error;
+					}
+				}
+
+				// Explicit column migrations for existing tables.
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+				$existing_columns = $wpdb->get_col( "DESCRIBE {$logs_table}", 0 );
+				if ( is_array( $existing_columns ) && ! empty( $existing_columns ) ) {
+					if ( ! in_array( 'token_age', $existing_columns, true ) ) {
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( "ALTER TABLE {$logs_table} ADD token_age float NULL DEFAULT NULL AFTER submission_time" );
+					}
+					if ( ! in_array( 'timing_status', $existing_columns, true ) ) {
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( "ALTER TABLE {$logs_table} ADD timing_status varchar(32) NOT NULL DEFAULT 'unknown' AFTER token_age" );
+						// Mark existing historical records without timezone/timing certainty as legacy_unknown.
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( "UPDATE {$logs_table} SET timing_status = 'legacy_unknown' WHERE timing_status = 'unknown' OR timing_status = ''" );
+					}
+					if ( ! in_array( 'turnstile_result', $existing_columns, true ) ) {
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( "ALTER TABLE {$logs_table} ADD turnstile_result varchar(32) NOT NULL DEFAULT 'disabled' AFTER timing_status" );
+					}
+					if ( ! in_array( 'mail_status', $existing_columns, true ) ) {
+						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+						$wpdb->query( "ALTER TABLE {$logs_table} ADD mail_status varchar(32) NOT NULL DEFAULT 'sent' AFTER turnstile_result" );
+					}
+					// Ensure submission_time is nullable to distinguish missing from 0ms.
+					// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+					$wpdb->query( "ALTER TABLE {$logs_table} MODIFY submission_time float NULL DEFAULT NULL" );
+				}
 			}
 
 			if ( ! empty( $wpdb->last_error ) && ! in_array( 'Database table creation error: ' . $wpdb->last_error, $result['errors'], true ) ) {
@@ -254,6 +306,13 @@ class Database {
 				'trust_reverse_proxies',
 				'trusted_proxy_ips',
 				'excluded_forms',
+				'turnstile_enabled',
+				'turnstile_site_key',
+				'turnstile_secret_key',
+				'turnstile_strict',
+				'turnstile_action',
+				'turnstile_hostname',
+				'moderation_mode',
 			);
 
 			foreach ( $keys as $key ) {
@@ -413,8 +472,8 @@ class Database {
 								// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 								$inserted = $wpdb->query(
 									$wpdb->prepare(
-										"INSERT INTO {$dest_logs} (id, created_at, form_type, form_id, risk_score, action_taken, reasons, ip_hash, masked_ip, user_agent, submission_time, is_spam)
-										VALUES (%d, %s, %s, %s, %d, %s, %s, %s, %s, %s, %f, %d)",
+										"INSERT INTO {$dest_logs} (id, created_at, form_type, form_id, risk_score, action_taken, reasons, ip_hash, masked_ip, user_agent, submission_time, token_age, timing_status, turnstile_result, mail_status, is_spam)
+										VALUES (%d, %s, %s, %s, %d, %s, %s, %s, %s, %s, %f, %s, %s, %s, %s, %d)",
 										$row_id,
 										$row['created_at'] ?? gmdate( 'Y-m-d H:i:s' ),
 										$row['form_type'] ?? 'unknown',
@@ -425,7 +484,11 @@ class Database {
 										$row['ip_hash'] ?? '',
 										$row['masked_ip'] ?? '',
 										$row['user_agent'] ?? '',
-										isset( $row['submission_time'] ) ? (float) $row['submission_time'] : 0.0,
+										isset( $row['submission_time'] ) ? (float) $row['submission_time'] : null,
+										null,
+										'legacy_unknown',
+										'disabled',
+										'sent',
 										isset( $row['is_spam'] ) ? (int) $row['is_spam'] : 0
 									)
 								);

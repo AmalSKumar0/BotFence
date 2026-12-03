@@ -47,10 +47,15 @@ class RateLimiterTest extends TestCase {
 
 	public function test_accepts_forwarded_header_from_trusted_proxy(): void {
 		$_SERVER['REMOTE_ADDR']          = '10.0.0.1'; // In trusted proxy list
-		$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.88, 10.0.0.1';
+		$_SERVER['HTTP_X_FORWARDED_FOR'] = '192.0.2.99, 203.0.113.88, 10.0.0.1';
 		update_option( 'kl_antispam_trust_reverse_proxies', 1 );
 
 		$this->assertSame( '203.0.113.88', $this->limiter->get_client_ip() );
+	}
+
+	public function test_invalid_cidr_prefix_does_not_trust_other_addresses(): void {
+		update_option( 'kl_antispam_trusted_proxy_ips', '192.0.2.0/invalid' );
+		$this->assertFalse( $this->limiter->is_trusted_proxy( '203.0.113.42' ) );
 	}
 
 	public function test_privacy_ip_hashing_and_masking(): void {

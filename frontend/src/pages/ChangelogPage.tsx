@@ -25,9 +25,21 @@ export const ChangelogPage: React.FC<PageProps> = ({ onOpenDownload, onNavigate 
 
   const releases = [
     {
+      version: '1.0.6',
+      date: 'December 3, 2026',
+      tag: 'Latest Stable Release',
+      summary: 'Automatic database upgrades, smoother form retries, and optional Cloudflare Turnstile verification.',
+      changes: [
+        'Upgrade database tables automatically on active installations.',
+        'Renew verification tokens on long-lived form pages and after Contact Form 7 AJAX submissions.',
+        'Apply the same token lifetime to issuance and validation.',
+        'Record expanded submission diagnostics in the WordPress dashboard.'
+      ]
+    },
+    {
       version: '1.0.2',
       date: 'November 17, 2026',
-      tag: 'Latest Stable Release',
+      tag: 'Previous Release',
       summary: 'Critical security fix for zero-time bot submission bypass, millisecond-precision timing enforcement, and HMAC token-verified server durations.',
       changes: [
         'Implemented strict mandatory blocking policy: verified durations under 1,000 ms (including 0 ms) are immediately blocked with a risk score of 100.',

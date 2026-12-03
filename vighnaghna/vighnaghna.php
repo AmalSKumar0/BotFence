@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       Vighnaghna
  * Plugin URI:        https://vighnaghna.amalskumar.dev
- * Description:       Lightweight, invisible anti-spam protection for WordPress forms. No CAPTCHA, no external requests.
- * Version:           1.0.2
+ * Description:       Lightweight, invisible anti-spam protection for WordPress forms. Local checks by default, with optional Cloudflare Turnstile verification.
+ * Version:           1.0.6
  * Requires at least: 6.0
  * Requires PHP:      8.1
  * Author:            Amal S Kumar
@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 // Vighnaghna Plugin Constants.
 if ( ! defined( 'VIGHNAGHNA_VERSION' ) ) {
-	define( 'VIGHNAGHNA_VERSION', '1.0.2' );
+	define( 'VIGHNAGHNA_VERSION', '1.0.6' );
 }
 
 if ( ! defined( 'VIGHNAGHNA_FILE' ) ) {
@@ -124,7 +124,7 @@ if ( ! function_exists( 'vighnaghna_activate' ) ) {
 	function vighnaghna_activate() {
 		try {
 			require_once VIGHNAGHNA_PATH . 'includes/class-database.php';
-			\Vighnaghna\Database::create_tables();
+			\Vighnaghna\Database::maybe_upgrade();
 			\Vighnaghna\Database::migrate_from_legacy();
 
 			// Ensure unique secret key for HMAC token signing.
@@ -248,4 +248,5 @@ if ( ! function_exists( 'vighnaghna' ) ) {
 }
 
 // Bootstrap plugin when all plugins are loaded.
+add_action( 'plugins_loaded', array( '\Vighnaghna\Database', 'maybe_upgrade' ), 0 );
 add_action( 'plugins_loaded', 'vighnaghna', 0 );

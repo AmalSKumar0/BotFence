@@ -89,6 +89,7 @@ abstract class Abstract_Form_Adapter implements Form_Adapter_Interface {
 
 		// Hidden security fields (contains primary Vighnaghna and legacy field names for universal compatibility).
 		$html  = "\n<!-- Vighnaghna Security Fields -->\n";
+		$html .= $this->engine->get_turnstile()->render_widget( $form_id );
 		$html .= $honeypot;
 		$html .= '<input type="hidden" name="vighnaghna_token" class="vighnaghna-token botfence-token kl-anti-spam-token" value="' . $token . '" data-form-id="' . esc_attr( $form_id ) . '" />' . "\n";
 		$html .= '<input type="hidden" name="botfence_token" class="vighnaghna-legacy-token botfence-legacy-token" value="' . $token . '" />' . "\n";
@@ -154,16 +155,16 @@ abstract class Abstract_Form_Adapter implements Form_Adapter_Interface {
 	 * }
 	 */
 	public function verify( array $data, string $form_id = '' ): array {
-		$token     = (string) ( $data['vighnaghna_token'] ?? $data['botfence_token'] ?? $data['kl_anti_spam_token'] ?? '' );
+		$token = $data['vighnaghna_token'] ?? $data['botfence_token'] ?? $data['kl_anti_spam_token'] ?? '';
 		$hp_fields = array();
 		foreach ( $data as $k => $v ) {
-			if ( str_starts_with( (string) $k, 'vighnaghna_' ) || str_starts_with( (string) $k, 'botfence_' ) || str_starts_with( (string) $k, 'kl_' ) ) {
+			if ( 'cf-turnstile-response' === $k || str_starts_with( (string) $k, 'vighnaghna_' ) || str_starts_with( (string) $k, 'botfence_' ) || str_starts_with( (string) $k, 'kl_' ) ) {
 				$hp_fields[ $k ] = $v;
 			}
 		}
 		$sec_hash  = md5( (string) wp_json_encode( $hp_fields ) );
 		$data_hash = md5( (string) wp_json_encode( $data ) );
-		$cache_key = $this->get_id() . ':' . $form_id . ':' . ( ! empty( $token ) ? ( hash( 'sha256', $token ) . '_' . $sec_hash ) : $data_hash );
+		$cache_key = $this->get_id() . ':' . $form_id . ':' . ( is_string( $token ) && '' !== $token ? ( hash( 'sha256', $token ) . '_' . $sec_hash ) : $data_hash );
 
 		if ( isset( self::$memoized_verifications[ $cache_key ] ) ) {
 			return self::$memoized_verifications[ $cache_key ];

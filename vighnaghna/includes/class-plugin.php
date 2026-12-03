@@ -226,10 +226,11 @@ class Plugin {
 		);
 
 		// Localize script data for caching compatibility and telemetry collection.
-		$token_lifetime = (int) ( get_option( 'vighnaghna_token_lifetime' ) ?: get_option( 'botfence_token_lifetime' ) ?: get_option( 'kl_antispam_token_lifetime', Token_Manager::DEFAULT_LIFETIME ) );
+		$token_lifetime = $this->token_manager->get_lifetime();
 		$min_time       = (float) ( get_option( 'vighnaghna_min_submission_time' ) ?: get_option( 'botfence_min_submission_time' ) ?: get_option( 'kl_antispam_min_submission_time', 2.5 ) );
 
 		$script_config = array(
+			'restTokenUrl'  => esc_url_raw( rest_url( 'vighnaghna/v1/token' ) ),
 			'restUrl'       => esc_url_raw( rest_url( 'vighnaghna/v1/' ) ),
 			'ajaxUrl'       => esc_url_raw( admin_url( 'admin-ajax.php' ) ),
 			'nonce'         => wp_create_nonce( 'wp_rest' ),
@@ -289,15 +290,18 @@ class Plugin {
 			);
 		}
 
-		$form_id    = sanitize_key( (string) $request->get_param( 'form_id' ) );
-		$token_data = $this->token_manager->generate_token( ! empty( $form_id ) ? $form_id : 'cached_page', $client_ip );
+		$requested_id = $request->get_param( 'form_id' );
+		$form_id      = is_scalar( $requested_id ) ? substr( sanitize_key( $requested_id ), 0, 128 ) : '';
+		$token_data   = $this->token_manager->generate_token( '' !== $form_id ? $form_id : 'cached_page', $client_ip );
 
 		return new WP_REST_Response(
 			array(
 				'token'      => $token_data['token'],
 				'expires_at' => $token_data['expires_at'],
+				'timestamp'  => $token_data['timestamp'],
 			),
-			200
+			200,
+			array( 'Cache-Control' => 'private, no-store' )
 		);
 	}
 
@@ -316,14 +320,15 @@ class Plugin {
 			return;
 		}
 
-		$form_id = isset( $_POST['form_id'] ) ? sanitize_key( wp_unslash( $_POST['form_id'] ) ) : 'cached_page'; // phpcs:ignore WordPress.Security.NonceVerification.Missing
-
-		$token_data = $this->token_manager->generate_token( $form_id, $client_ip );
+		$requested_id = $_POST['form_id'] ?? ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$form_id      = is_string( $requested_id ) ? substr( sanitize_key( wp_unslash( $requested_id ) ), 0, 128 ) : '';
+		$token_data   = $this->token_manager->generate_token( '' !== $form_id ? $form_id : 'cached_page', $client_ip );
 
 		wp_send_json_success(
 			array(
 				'token'      => $token_data['token'],
 				'expires_at' => $token_data['expires_at'],
+				'timestamp'  => $token_data['timestamp'],
 			)
 		);
 	}

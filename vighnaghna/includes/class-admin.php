@@ -119,7 +119,7 @@ class Admin {
 
 		$base_url  = defined( 'VIGHNAGHNA_URL' ) ? VIGHNAGHNA_URL : plugin_dir_url( dirname( __FILE__ ) );
 		$base_path = defined( 'VIGHNAGHNA_PATH' ) ? VIGHNAGHNA_PATH : plugin_dir_path( dirname( __FILE__ ) );
-		$version   = defined( 'VIGHNAGHNA_VERSION' ) ? VIGHNAGHNA_VERSION : '1.0.2';
+		$version   = defined( 'VIGHNAGHNA_VERSION' ) ? VIGHNAGHNA_VERSION : '1.0.5';
 
 		$css_url = file_exists( $base_path . 'assets/css/vighnaghna-admin.css' )
 			? $base_url . 'assets/css/vighnaghna-admin.css'
@@ -191,6 +191,7 @@ class Admin {
 
 	/**
 	 * Sanitizes and saves settings to current and legacy option names for seamless backwards compatibility.
+	 * Scopes updates by the submitting tab to ensure saving one section never overwrites unrelated settings.
 	 */
 	protected function save_settings(): void {
 		$valid_nonce = check_admin_referer( 'vighnaghna_save_settings_action', 'vighnaghna_save_settings_nonce' )
@@ -207,77 +208,130 @@ class Admin {
 			update_option( 'kl_antispam_' . $suffix, $val );
 		};
 
-		// Toggles & numbers.
-		$enabled = ( isset( $_POST['vighnaghna_enabled'] ) || isset( $_POST['botfence_enabled'] ) || isset( $_POST['kl_antispam_enabled'] ) ) ? 1 : 0;
-		$update_all( 'enabled', $enabled );
+		$current_tab = isset( $_POST['vighnaghna_current_tab'] )
+			? sanitize_key( (string) $_POST['vighnaghna_current_tab'] )
+			: ( isset( $_POST['botfence_current_tab'] ) ? sanitize_key( (string) $_POST['botfence_current_tab'] ) : '' );
 
-		$min_time = max( 0.5, floatval( $_POST['vighnaghna_min_submission_time'] ?? $_POST['botfence_min_submission_time'] ?? $_POST['kl_antispam_min_submission_time'] ?? 2.5 ) );
-		$update_all( 'min_submission_time', $min_time );
+		if ( 'integrations' === $current_tab ) {
+			// Integrations tab: only update adapter toggles and excluded forms.
+			$adapters = $this->detector->get_adapters();
+			foreach ( $adapters as $id => $adapter ) {
+				$is_on = ( isset( $_POST[ 'vighnaghna_enable_' . $id ] ) || isset( $_POST[ 'botfence_enable_' . $id ] ) || isset( $_POST[ 'kl_antispam_enable_' . $id ] ) ) ? 1 : 0;
+				$update_all( 'enable_' . $id, $is_on );
+			}
 
-		$lifetime = max( 60, intval( $_POST['vighnaghna_token_lifetime'] ?? $_POST['botfence_token_lifetime'] ?? $_POST['kl_antispam_token_lifetime'] ?? 600 ) );
-		$update_all( 'token_lifetime', $lifetime );
-
-		$hp_enabled = ( isset( $_POST['vighnaghna_honeypot_enabled'] ) || isset( $_POST['botfence_honeypot_enabled'] ) || isset( $_POST['kl_antispam_honeypot_enabled'] ) ) ? 1 : 0;
-		$update_all( 'honeypot_enabled', $hp_enabled );
-
-		$adaptive = ( isset( $_POST['vighnaghna_adaptive_challenge'] ) || isset( $_POST['botfence_adaptive_challenge'] ) || isset( $_POST['kl_antispam_adaptive_challenge'] ) ) ? 1 : 0;
-		$update_all( 'adaptive_challenge', $adaptive );
-
-		// Thresholds.
-		$th_challenge = max( 1, min( 99, intval( $_POST['vighnaghna_risk_threshold_challenge'] ?? $_POST['botfence_risk_threshold_challenge'] ?? $_POST['kl_antispam_risk_threshold_challenge'] ?? 30 ) ) );
-		$update_all( 'risk_threshold_challenge', $th_challenge );
-
-		$th_block = max( 2, min( 100, intval( $_POST['vighnaghna_risk_threshold_block'] ?? $_POST['botfence_risk_threshold_block'] ?? $_POST['kl_antispam_risk_threshold_block'] ?? 60 ) ) );
-		$update_all( 'risk_threshold_block', $th_block );
-
-		// Weights: include all supported signals including headless browser & synthetic events.
-		$weights = array(
-			'weight_honeypot'             => 100,
-			'weight_invalid_token'        => 100,
-			'weight_expired_token'        => 80,
-			'weight_fast_submit'          => 30,
-			'weight_rate_limit'           => 40,
-			'weight_excessive_urls'       => 25,
-			'weight_suspicious_telemetry' => 20,
-			'weight_repeated_message'     => 35,
-			'weight_headless_browser'     => 50,
-			'weight_untrusted_event'      => 45,
-		);
-
-		foreach ( $weights as $w_key => $w_def ) {
-			$val = max( 0, min( 100, intval( $_POST[ 'vighnaghna_' . $w_key ] ?? $_POST[ 'botfence_' . $w_key ] ?? $_POST[ 'kl_antispam_' . $w_key ] ?? $w_def ) ) );
-			$update_all( $w_key, $val );
+			if ( isset( $_POST['vighnaghna_excluded_forms'] ) || isset( $_POST['botfence_excluded_forms'] ) || isset( $_POST['kl_antispam_excluded_forms'] ) ) {
+				$excluded = sanitize_textarea_field( wp_unslash( $_POST['vighnaghna_excluded_forms'] ?? $_POST['botfence_excluded_forms'] ?? $_POST['kl_antispam_excluded_forms'] ?? '' ) );
+				$update_all( 'excluded_forms', $excluded );
+			}
+			return;
 		}
 
-		// Rate Limits.
-		$rate_min = max( 1, intval( $_POST['vighnaghna_rate_limit_ip_per_minute'] ?? $_POST['botfence_rate_limit_ip_per_minute'] ?? $_POST['kl_antispam_rate_limit_ip_per_minute'] ?? 5 ) );
-		$update_all( 'rate_limit_ip_per_minute', $rate_min );
+		if ( 'rates' === $current_tab ) {
+			// Rates tab: only update frequency limits, quarantine, retention, and proxy config.
+			if ( isset( $_POST['vighnaghna_rate_limit_ip_per_minute'] ) || isset( $_POST['botfence_rate_limit_ip_per_minute'] ) || isset( $_POST['kl_antispam_rate_limit_ip_per_minute'] ) ) {
+				$rate_min = max( 1, intval( $_POST['vighnaghna_rate_limit_ip_per_minute'] ?? $_POST['botfence_rate_limit_ip_per_minute'] ?? $_POST['kl_antispam_rate_limit_ip_per_minute'] ?? 5 ) );
+				$update_all( 'rate_limit_ip_per_minute', $rate_min );
+			}
 
-		$rate_hr = max( 5, intval( $_POST['vighnaghna_rate_limit_ip_per_hour'] ?? $_POST['botfence_rate_limit_ip_per_hour'] ?? $_POST['kl_antispam_rate_limit_ip_per_hour'] ?? 30 ) );
-		$update_all( 'rate_limit_ip_per_hour', $rate_hr );
+			if ( isset( $_POST['vighnaghna_rate_limit_ip_per_hour'] ) || isset( $_POST['botfence_rate_limit_ip_per_hour'] ) || isset( $_POST['kl_antispam_rate_limit_ip_per_hour'] ) ) {
+				$rate_hr = max( 5, intval( $_POST['vighnaghna_rate_limit_ip_per_hour'] ?? $_POST['botfence_rate_limit_ip_per_hour'] ?? $_POST['kl_antispam_rate_limit_ip_per_hour'] ?? 30 ) );
+				$update_all( 'rate_limit_ip_per_hour', $rate_hr );
+			}
 
-		$quarantine = max( 60, intval( $_POST['vighnaghna_quarantine_duration'] ?? $_POST['botfence_quarantine_duration'] ?? $_POST['kl_antispam_quarantine_duration'] ?? 900 ) );
-		$update_all( 'quarantine_duration', $quarantine );
+			if ( isset( $_POST['vighnaghna_quarantine_duration'] ) || isset( $_POST['botfence_quarantine_duration'] ) || isset( $_POST['kl_antispam_quarantine_duration'] ) ) {
+				$quarantine = max( 60, intval( $_POST['vighnaghna_quarantine_duration'] ?? $_POST['botfence_quarantine_duration'] ?? $_POST['kl_antispam_quarantine_duration'] ?? 900 ) );
+				$update_all( 'quarantine_duration', $quarantine );
+			}
 
-		$retention = max( 1, intval( $_POST['vighnaghna_log_retention_days'] ?? $_POST['botfence_log_retention_days'] ?? $_POST['kl_antispam_log_retention_days'] ?? 30 ) );
-		$update_all( 'log_retention_days', $retention );
+			if ( isset( $_POST['vighnaghna_log_retention_days'] ) || isset( $_POST['botfence_log_retention_days'] ) || isset( $_POST['kl_antispam_log_retention_days'] ) ) {
+				$retention = max( 1, intval( $_POST['vighnaghna_log_retention_days'] ?? $_POST['botfence_log_retention_days'] ?? $_POST['kl_antispam_log_retention_days'] ?? 30 ) );
+				$update_all( 'log_retention_days', $retention );
+			}
 
-		// Integrations.
-		$adapters = $this->detector->get_adapters();
-		foreach ( $adapters as $id => $adapter ) {
-			$is_on = ( isset( $_POST[ 'vighnaghna_enable_' . $id ] ) || isset( $_POST[ 'botfence_enable_' . $id ] ) || isset( $_POST[ 'kl_antispam_enable_' . $id ] ) ) ? 1 : 0;
-			$update_all( 'enable_' . $id, $is_on );
+			$trust_proxy = ( isset( $_POST['vighnaghna_trust_reverse_proxies'] ) || isset( $_POST['botfence_trust_reverse_proxies'] ) || isset( $_POST['kl_antispam_trust_reverse_proxies'] ) ) ? 1 : 0;
+			$update_all( 'trust_reverse_proxies', $trust_proxy );
+
+			if ( isset( $_POST['vighnaghna_trusted_proxy_ips'] ) || isset( $_POST['botfence_trusted_proxy_ips'] ) || isset( $_POST['kl_antispam_trusted_proxy_ips'] ) ) {
+				$proxy_ips = sanitize_textarea_field( wp_unslash( $_POST['vighnaghna_trusted_proxy_ips'] ?? $_POST['botfence_trusted_proxy_ips'] ?? $_POST['kl_antispam_trusted_proxy_ips'] ?? "127.0.0.1\n::1" ) );
+				$update_all( 'trusted_proxy_ips', $proxy_ips );
+			}
+			return;
 		}
 
-		// Reverse Proxies & Exclusions.
-		$trust_proxy = ( isset( $_POST['vighnaghna_trust_reverse_proxies'] ) || isset( $_POST['botfence_trust_reverse_proxies'] ) || isset( $_POST['kl_antispam_trust_reverse_proxies'] ) ) ? 1 : 0;
-		$update_all( 'trust_reverse_proxies', $trust_proxy );
+		if ( 'risk' === $current_tab ) {
+			// Risk tab: update thresholds, timings, weights, turnstile, moderation.
+			if ( isset( $_POST['vighnaghna_has_general_toggles'] ) ) {
+				$enabled = ( isset( $_POST['vighnaghna_enabled'] ) || isset( $_POST['botfence_enabled'] ) || isset( $_POST['kl_antispam_enabled'] ) ) ? 1 : 0;
+				$update_all( 'enabled', $enabled );
 
-		$proxy_ips = sanitize_textarea_field( wp_unslash( $_POST['vighnaghna_trusted_proxy_ips'] ?? $_POST['botfence_trusted_proxy_ips'] ?? $_POST['kl_antispam_trusted_proxy_ips'] ?? "127.0.0.1\n::1" ) );
-		$update_all( 'trusted_proxy_ips', $proxy_ips );
+				$hp_enabled = ( isset( $_POST['vighnaghna_honeypot_enabled'] ) || isset( $_POST['botfence_honeypot_enabled'] ) || isset( $_POST['kl_antispam_honeypot_enabled'] ) ) ? 1 : 0;
+				$update_all( 'honeypot_enabled', $hp_enabled );
 
-		$excluded = sanitize_textarea_field( wp_unslash( $_POST['vighnaghna_excluded_forms'] ?? $_POST['botfence_excluded_forms'] ?? $_POST['kl_antispam_excluded_forms'] ?? '' ) );
-		$update_all( 'excluded_forms', $excluded );
+				$adaptive = ( isset( $_POST['vighnaghna_adaptive_challenge'] ) || isset( $_POST['botfence_adaptive_challenge'] ) || isset( $_POST['kl_antispam_adaptive_challenge'] ) ) ? 1 : 0;
+				$update_all( 'adaptive_challenge', $adaptive );
+			}
+
+			$moderation_mode = ( isset( $_POST['vighnaghna_moderation_mode'] ) || isset( $_POST['botfence_moderation_mode'] ) || isset( $_POST['kl_antispam_moderation_mode'] ) ) ? 1 : 0;
+			$update_all( 'moderation_mode', $moderation_mode );
+
+			$turnstile_enabled = ( isset( $_POST['vighnaghna_turnstile_enabled'] ) || isset( $_POST['botfence_turnstile_enabled'] ) || isset( $_POST['kl_antispam_turnstile_enabled'] ) ) ? 1 : 0;
+			$update_all( 'turnstile_enabled', $turnstile_enabled );
+
+			if ( isset( $_POST['vighnaghna_turnstile_site_key'] ) || isset( $_POST['botfence_turnstile_site_key'] ) || isset( $_POST['kl_antispam_turnstile_site_key'] ) ) {
+				$site_key = sanitize_text_field( wp_unslash( $_POST['vighnaghna_turnstile_site_key'] ?? $_POST['botfence_turnstile_site_key'] ?? $_POST['kl_antispam_turnstile_site_key'] ?? '' ) );
+				$update_all( 'turnstile_site_key', $site_key );
+			}
+
+			if ( isset( $_POST['vighnaghna_turnstile_secret_key'] ) || isset( $_POST['botfence_turnstile_secret_key'] ) || isset( $_POST['kl_antispam_turnstile_secret_key'] ) ) {
+				$secret_key = sanitize_text_field( wp_unslash( $_POST['vighnaghna_turnstile_secret_key'] ?? $_POST['botfence_turnstile_secret_key'] ?? $_POST['kl_antispam_turnstile_secret_key'] ?? '' ) );
+				$update_all( 'turnstile_secret_key', $secret_key );
+			}
+
+			$strict_turnstile = ( isset( $_POST['vighnaghna_turnstile_strict_mode'] ) || isset( $_POST['botfence_turnstile_strict_mode'] ) || isset( $_POST['kl_antispam_turnstile_strict_mode'] ) ) ? 1 : 0;
+			$update_all( 'turnstile_strict_mode', $strict_turnstile );
+
+			if ( isset( $_POST['vighnaghna_min_submission_time'] ) || isset( $_POST['botfence_min_submission_time'] ) || isset( $_POST['kl_antispam_min_submission_time'] ) ) {
+				$min_time = max( 0.5, floatval( $_POST['vighnaghna_min_submission_time'] ?? $_POST['botfence_min_submission_time'] ?? $_POST['kl_antispam_min_submission_time'] ?? 2.5 ) );
+				$update_all( 'min_submission_time', $min_time );
+			}
+
+			if ( isset( $_POST['vighnaghna_token_lifetime'] ) || isset( $_POST['botfence_token_lifetime'] ) || isset( $_POST['kl_antispam_token_lifetime'] ) ) {
+				$lifetime = max( 60, intval( $_POST['vighnaghna_token_lifetime'] ?? $_POST['botfence_token_lifetime'] ?? $_POST['kl_antispam_token_lifetime'] ?? 600 ) );
+				$update_all( 'token_lifetime', $lifetime );
+			}
+
+			if ( isset( $_POST['vighnaghna_risk_threshold_challenge'] ) || isset( $_POST['botfence_risk_threshold_challenge'] ) || isset( $_POST['kl_antispam_risk_threshold_challenge'] ) ) {
+				$th_challenge = max( 1, min( 99, intval( $_POST['vighnaghna_risk_threshold_challenge'] ?? $_POST['botfence_risk_threshold_challenge'] ?? $_POST['kl_antispam_risk_threshold_challenge'] ?? 30 ) ) );
+				$update_all( 'risk_threshold_challenge', $th_challenge );
+			}
+
+			if ( isset( $_POST['vighnaghna_risk_threshold_block'] ) || isset( $_POST['botfence_risk_threshold_block'] ) || isset( $_POST['kl_antispam_risk_threshold_block'] ) ) {
+				$th_block = max( 2, min( 100, intval( $_POST['vighnaghna_risk_threshold_block'] ?? $_POST['botfence_risk_threshold_block'] ?? $_POST['kl_antispam_risk_threshold_block'] ?? 60 ) ) );
+				$update_all( 'risk_threshold_block', $th_block );
+			}
+
+			$weights = array(
+				'weight_honeypot'             => 100,
+				'weight_invalid_token'        => 100,
+				'weight_expired_token'        => 80,
+				'weight_fast_submit'          => 30,
+				'weight_rate_limit'           => 40,
+				'weight_excessive_urls'       => 25,
+				'weight_suspicious_telemetry' => 20,
+				'weight_repeated_message'     => 35,
+				'weight_headless_browser'     => 50,
+				'weight_untrusted_event'      => 45,
+			);
+
+			foreach ( $weights as $w_key => $w_def ) {
+				if ( isset( $_POST[ 'vighnaghna_' . $w_key ] ) || isset( $_POST[ 'botfence_' . $w_key ] ) || isset( $_POST[ 'kl_antispam_' . $w_key ] ) ) {
+					$val = max( 0, min( 100, intval( $_POST[ 'vighnaghna_' . $w_key ] ?? $_POST[ 'botfence_' . $w_key ] ?? $_POST[ 'kl_antispam_' . $w_key ] ?? $w_def ) ) );
+					$update_all( $w_key, $val );
+				}
+			}
+			return;
+		}
 	}
 
 	/**
@@ -325,7 +379,24 @@ class Admin {
 			return implode( ',', $escaped ) . "\r\n";
 		};
 
-		echo $format_csv_row( array( 'ID', 'Date/Time (UTC)', 'Form Type', 'Form ID', 'Risk Score', 'Action', 'Signals', 'Masked IP', 'Duration (s)', 'Is Spam' ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		$headers = array(
+			'ID',
+			'Date/Time (UTC)',
+			'Date/Time (IST)',
+			'Form Type',
+			'Form ID',
+			'Risk Score',
+			'Action',
+			'Signals',
+			'Masked IP',
+			'Token Age (s)',
+			'Duration (s)',
+			'Timing Status',
+			'Turnstile Result',
+			'Mail Status',
+			'Is Spam',
+		);
+		echo $format_csv_row( $headers ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 
 		$logs_data = $this->engine->get_logger()->get_logs( array( 'per_page' => 5000 ) );
 		foreach ( $logs_data['items'] as $log ) {
@@ -337,16 +408,25 @@ class Admin {
 				}
 			}
 
+			$token_age_val = null !== $log->token_age ? sprintf( '%.2f', $log->token_age ) : '';
+			$dur_val       = null !== $log->submission_time ? sprintf( '%.2f', $log->submission_time ) : '';
+			$ist_time      = Logger::to_ist( (string) $log->created_at );
+
 			$row = array(
 				$log->id,
 				$log->created_at,
+				$ist_time,
 				$log->form_type,
 				$log->form_id,
 				$log->risk_score,
 				$log->action_taken,
 				implode( '; ', $signals_list ),
 				$log->masked_ip,
-				$log->submission_time,
+				$token_age_val,
+				$dur_val,
+				$log->timing_status ?? 'unknown',
+				$log->turnstile_result ?? 'disabled',
+				$log->mail_status ?? 'sent',
 				$log->is_spam ? 'Yes' : 'No',
 			);
 
@@ -809,7 +889,7 @@ class Admin {
 									$fname        = $form_names[ $item->form_type ] ?? ucfirst( str_replace( '_', ' ', $item->form_type ) );
 									?>
 									<tr>
-										<td><strong><?php echo esc_html( human_time_diff( strtotime( $item->created_at ), time() ) . ' ' . __( 'ago', 'vighnaghna' ) ); ?></strong></td>
+										<td><strong><?php echo esc_html( human_time_diff( strtotime( $item->created_at . ' UTC' ), time() ) . ' ' . __( 'ago', 'vighnaghna' ) ); ?></strong></td>
 										<td><code><?php echo esc_html( $fname ); ?></code></td>
 										<td>
 											<span class="vighnaghna-badge botfence-badge kl-badge kl-badge-block">
@@ -887,6 +967,104 @@ class Admin {
 				<form method="post" action="">
 					<?php wp_nonce_field( 'vighnaghna_save_settings_action', 'vighnaghna_save_settings_nonce' ); ?>
 					<input type="hidden" name="vighnaghna_current_tab" value="risk" />
+					<input type="hidden" name="vighnaghna_has_general_toggles" value="1" />
+
+					<div class="vighnaghna-panel botfence-panel kl-panel">
+						<h2 class="vighnaghna-panel-title botfence-panel-title kl-panel-title"><?php esc_html_e( 'Core Engine & Moderation Mode', 'vighnaghna' ); ?></h2>
+						<p class="description"><?php esc_html_e( 'Enable or disable defense modules and select submission handling workflows.', 'vighnaghna' ); ?></p>
+
+						<div class="vighnaghna-form-grid botfence-form-grid kl-form-grid">
+							<div>
+								<label for="vighnaghna_enabled"><?php esc_html_e( 'Vighnaghna Defense Engine', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Master switch enabling automated bot detection and multi-layer verification.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_enabled" name="vighnaghna_enabled" value="1" <?php checked( $this->get_conf( 'enabled', 1 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+
+							<div>
+								<label for="vighnaghna_honeypot_enabled"><?php esc_html_e( 'Dynamic Concealed Honeypot Traps', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Renders dynamically named, invisible trap fields to immediately catch dumb bot crawlers.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_honeypot_enabled" name="vighnaghna_honeypot_enabled" value="1" <?php checked( $this->get_conf( 'honeypot_enabled', 1 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+
+							<div>
+								<label for="vighnaghna_adaptive_challenge"><?php esc_html_e( 'Adaptive Math Challenge', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Presents an accessible arithmetic challenge for medium-risk visitors before rejecting.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_adaptive_challenge" name="vighnaghna_adaptive_challenge" value="1" <?php checked( $this->get_conf( 'adaptive_challenge', 0 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+
+							<div>
+								<label for="vighnaghna_moderation_mode"><?php esc_html_e( 'Moderation-Before-Email Mode', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'When enabled, Contact Form 7 submissions succeed on the frontend, but email dispatch is held in the audit log pending administrator review.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_moderation_mode" name="vighnaghna_moderation_mode" value="1" <?php checked( $this->get_conf( 'moderation_mode', 0 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+						</div>
+					</div>
+
+					<div class="vighnaghna-panel botfence-panel kl-panel">
+						<h2 class="vighnaghna-panel-title botfence-panel-title kl-panel-title"><?php esc_html_e( 'Cloudflare Turnstile (Optional Zero-Friction CAPTCHA)', 'vighnaghna' ); ?></h2>
+						<p class="description"><?php esc_html_e( 'Seamlessly embed Cloudflare Turnstile into protected forms. Includes format pre-validation and remote fallback verification.', 'vighnaghna' ); ?></p>
+
+						<div class="vighnaghna-form-grid botfence-form-grid kl-form-grid">
+							<div>
+								<label for="vighnaghna_turnstile_enabled"><?php esc_html_e( 'Enable Cloudflare Turnstile', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Embeds Turnstile widget on supported forms and verifies responses with Cloudflare.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_turnstile_enabled" name="vighnaghna_turnstile_enabled" value="1" <?php checked( $this->get_conf( 'turnstile_enabled', 0 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+
+							<div>
+								<label for="vighnaghna_turnstile_site_key"><?php esc_html_e( 'Turnstile Site Key', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Public site key provided in Cloudflare Dashboard.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<input type="text" id="vighnaghna_turnstile_site_key" name="vighnaghna_turnstile_site_key" value="<?php echo esc_attr( $this->get_conf( 'turnstile_site_key', '' ) ); ?>" class="regular-text code" autocomplete="off" />
+							</div>
+
+							<div>
+								<label for="vighnaghna_turnstile_secret_key"><?php esc_html_e( 'Turnstile Secret Key', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'Private secret key for server-side siteverify API call.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<input type="password" id="vighnaghna_turnstile_secret_key" name="vighnaghna_turnstile_secret_key" value="<?php echo esc_attr( $this->get_conf( 'turnstile_secret_key', '' ) ); ?>" class="regular-text code" autocomplete="new-password" />
+							</div>
+
+							<div>
+								<label for="vighnaghna_turnstile_strict_mode"><?php esc_html_e( 'Strict Mode (Hard Block on Failure)', 'vighnaghna' ); ?></label>
+								<div class="vighnaghna-desc botfence-desc kl-desc"><?php esc_html_e( 'When enabled, failed Turnstile verifications immediately hard-block the submission (100 risk points) rather than adding advisory score.', 'vighnaghna' ); ?></div>
+							</div>
+							<div>
+								<label class="vighnaghna-switch botfence-switch kl-switch">
+									<input type="checkbox" id="vighnaghna_turnstile_strict_mode" name="vighnaghna_turnstile_strict_mode" value="1" <?php checked( $this->get_conf( 'turnstile_strict_mode', 0 ) ); ?> />
+									<span class="vighnaghna-slider botfence-slider kl-slider"></span>
+								</label>
+							</div>
+						</div>
+					</div>
+
 					<div class="vighnaghna-panel botfence-panel kl-panel">
 						<h2 class="vighnaghna-panel-title botfence-panel-title kl-panel-title"><?php esc_html_e( 'Risk Thresholds & Decision Logic', 'vighnaghna' ); ?></h2>
 						<p class="description"><?php esc_html_e( 'Configure how the risk engine evaluates composite scores (0 to 100 points).', 'vighnaghna' ); ?></p>
@@ -1093,19 +1271,24 @@ class Admin {
 						<table class="vighnaghna-table botfence-table kl-table">
 							<thead>
 								<tr>
-									<th><?php esc_html_e( 'Date & Time', 'vighnaghna' ); ?></th>
+									<th><?php esc_html_e( 'Date & Time (UTC / IST)', 'vighnaghna' ); ?></th>
 									<th><?php esc_html_e( 'Form', 'vighnaghna' ); ?></th>
 									<th><?php esc_html_e( 'Risk Score', 'vighnaghna' ); ?></th>
 									<th><?php esc_html_e( 'Action Taken', 'vighnaghna' ); ?></th>
 									<th><?php esc_html_e( 'Visitor IP', 'vighnaghna' ); ?></th>
-									<th><?php esc_html_e( 'Duration', 'vighnaghna' ); ?></th>
+									<th><?php esc_html_e( 'Timing', 'vighnaghna' ); ?></th>
+									<th><?php esc_html_e( 'Turnstile', 'vighnaghna' ); ?></th>
+									<th><?php esc_html_e( 'Mail Status', 'vighnaghna' ); ?></th>
 									<th><?php esc_html_e( 'Details', 'vighnaghna' ); ?></th>
 								</tr>
 							</thead>
 							<tbody>
 								<?php foreach ( $logs['items'] as $entry ) : ?>
 									<tr>
-										<td><?php echo esc_html( $entry->created_at ); ?></td>
+										<td>
+											<strong><?php echo esc_html( $entry->created_at ); ?></strong> UTC<br>
+											<small style="color: #646970;"><?php echo esc_html( Logger::to_ist( (string) $entry->created_at ) ); ?> IST</small>
+										</td>
 										<td><code><?php echo esc_html( $entry->form_type . ( $entry->form_id ? ' (' . $entry->form_id . ')' : '' ) ); ?></code></td>
 										<td>
 											<span class="vighnaghna-badge botfence-badge kl-badge <?php echo $entry->risk_score >= 60 ? 'vighnaghna-badge-block botfence-badge-block kl-badge-block' : ( $entry->risk_score >= 30 ? 'vighnaghna-badge-challenge botfence-badge-challenge kl-badge-challenge' : 'vighnaghna-badge-allow botfence-badge-allow kl-badge-allow' ); ?>">
@@ -1118,13 +1301,30 @@ class Admin {
 											</span>
 										</td>
 										<td><code><?php echo esc_html( $entry->masked_ip ); ?></code></td>
-										<td><?php echo esc_html( sprintf( '%.2fs', $entry->submission_time ) ); ?></td>
+										<td>
+											<?php if ( null !== $entry->submission_time ) : ?>
+												<span><?php echo esc_html( sprintf( '%.2fs', $entry->submission_time ) ); ?></span>
+											<?php else : ?>
+												<span style="color: #8c8f94;"><?php esc_html_e( 'No duration', 'vighnaghna' ); ?></span>
+											<?php endif; ?>
+											<?php if ( null !== $entry->token_age ) : ?>
+												<br><small style="color: #646970;">Age: <?php echo esc_html( sprintf( '%.2fs', $entry->token_age ) ); ?></small>
+											<?php endif; ?>
+										</td>
+										<td>
+											<code><?php echo esc_html( $entry->turnstile_result ?? 'disabled' ); ?></code>
+										</td>
+										<td>
+											<span class="vighnaghna-badge botfence-badge kl-badge <?php echo 'sent' === ( $entry->mail_status ?? '' ) ? 'kl-badge-allow' : ( 'held' === ( $entry->mail_status ?? '' ) ? 'kl-badge-challenge' : 'kl-badge-block' ); ?>">
+												<?php echo esc_html( strtoupper( $entry->mail_status ?? 'sent' ) ); ?>
+											</span>
+										</td>
 										<td>
 											<a href="#" class="vighnaghna-toggle-details botfence-toggle-details kl-toggle-details"><?php esc_html_e( 'View Signals', 'vighnaghna' ); ?></a>
 										</td>
 									</tr>
 									<tr class="vighnaghna-details-row botfence-details-row kl-details-row" style="display: none;">
-										<td colspan="7" class="vighnaghna-details-cell">
+										<td colspan="9" class="vighnaghna-details-cell">
 											<strong><?php esc_html_e( 'Triggered Signals:', 'vighnaghna' ); ?></strong>
 											<?php
 											$reasons = json_decode( (string) $entry->reasons, true );

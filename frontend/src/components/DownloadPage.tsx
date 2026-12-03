@@ -113,11 +113,11 @@ export const DownloadPage: React.FC<DownloadPageProps> = ({ onBackHome }) => {
           </div>
 
           <p className="text-xs sm:text-sm text-[#8E8E8E] leading-relaxed max-w-md">
-            Invisible anti-spam for WordPress forms. Zero CAPTCHAs, zero tracking cookies, zero external requests.
+            Invisible anti-spam for WordPress forms. Zero CAPTCHAs, zero tracking cookies, local verification by default.
           </p>
 
           <div className="pt-2 text-xs text-[#666666] tracking-wider uppercase font-medium">
-            v1.0.2 • Free & Open Source (GPL-2.0+) • Self-Hosted
+            v1.0.6 • Free & Open Source (GPL-2.0+) • Self-Hosted
           </div>
 
         </div>

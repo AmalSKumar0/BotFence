@@ -46,6 +46,15 @@ class TokenManagerTest extends TestCase {
 		$this->assertEmpty( $result['error_message'] );
 	}
 
+	public function test_minimum_configurable_lifetime_matches_validation(): void {
+		update_option( 'vighnaghna_token_lifetime', 60 );
+		$issued_at = time();
+		$generated = $this->manager->generate_token( 'test_form', '', $issued_at );
+
+		$this->assertSame( $issued_at + 60, $generated['expires_at'] );
+		$this->assertSame( 'expired', $this->manager->validate_token( $generated['token'], 'test_form', '', $issued_at + 61 )['status'] );
+	}
+
 	public function test_missing_token_fails(): void {
 		$result = $this->manager->validate_token( null );
 

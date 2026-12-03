@@ -27,6 +27,14 @@ class Token_Manager {
 	public const DEFAULT_LIFETIME = 600;
 
 	/**
+	 * Returns the lifetime shared by token issuance and validation.
+	 */
+	public function get_lifetime(): int {
+		$lifetime = (int) ( get_option( 'vighnaghna_token_lifetime' ) ?: get_option( 'botfence_token_lifetime' ) ?: get_option( 'kl_antispam_token_lifetime', self::DEFAULT_LIFETIME ) );
+		return $lifetime >= 60 ? $lifetime : self::DEFAULT_LIFETIME;
+	}
+
+	/**
 	 * Cached secret key.
 	 *
 	 * @var string|null
@@ -98,10 +106,7 @@ class Token_Manager {
 			$timestamp_s  = (int) round( $micro );
 		}
 
-		$lifetime = (int) ( get_option( 'vighnaghna_token_lifetime' ) ?: get_option( 'botfence_token_lifetime' ) ?: get_option( 'kl_antispam_token_lifetime', self::DEFAULT_LIFETIME ) );
-		if ( $lifetime <= 60 ) {
-			$lifetime = self::DEFAULT_LIFETIME;
-		}
+		$lifetime = $this->get_lifetime();
 
 		try {
 			$nonce = bin2hex( random_bytes( 16 ) );
@@ -158,7 +163,7 @@ class Token_Manager {
 	public function validate_token( $token, string $form_id = '', string $client_ip = '', $current_time = null ): array {
 		$weight_invalid = (int) ( get_option( 'vighnaghna_weight_invalid_token' ) ?: get_option( 'botfence_weight_invalid_token' ) ?: get_option( 'kl_antispam_weight_invalid_token', 100 ) );
 		$weight_expired = (int) ( get_option( 'vighnaghna_weight_expired_token' ) ?: get_option( 'botfence_weight_expired_token' ) ?: get_option( 'kl_antispam_weight_expired_token', 80 ) );
-		$lifetime       = (int) ( get_option( 'vighnaghna_token_lifetime' ) ?: get_option( 'botfence_token_lifetime' ) ?: get_option( 'kl_antispam_token_lifetime', self::DEFAULT_LIFETIME ) );
+		$lifetime       = $this->get_lifetime();
 
 		// 1. Missing Token.
 		if ( empty( $token ) || ! is_string( $token ) ) {
@@ -373,32 +378,34 @@ class Token_Manager {
 		// Check if table exists in current database.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
 		$table_exists = $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table ) ) );
-		if ( $table_exists === $table ) {
-			$wpdb->suppress_errors( true );
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
-			$inserted = $wpdb->query(
-				$wpdb->prepare(
-					"INSERT INTO {$table} (token_hash, form_id, consumed_at, expires_at) VALUES (%s, %s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-					$nonce_hash,
-					$form_id,
-					$consumed_at,
-					$expires_at
-				)
-			);
-			$wpdb->suppress_errors( false );
-
-			if ( false === $inserted || 0 === $inserted ) {
-				return false;
-			}
-			return true;
-		}
-
-		// Fallback to transient-based consumption if database table is not yet provisioned.
-		$transient_key = 'vighnaghna_used_tok_' . md5( $nonce_hash );
-		if ( get_transient( $transient_key ) ) {
+		if ( ! empty( $wpdb->last_error ) ) {
+			// Fail-closed on database table query error.
 			return false;
 		}
-		set_transient( $transient_key, 1, 900 );
+
+		if ( $table_exists !== $table ) {
+			// The unique database key is required to prevent concurrent replay.
+			return false;
+		}
+
+		$previous_suppression = $wpdb->suppress_errors( true );
+		$wpdb->last_error = '';
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, PluginCheck.Security.DirectDB.UnescapedDBParameter
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO {$table} (token_hash, form_id, consumed_at, expires_at) VALUES (%s, %s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$nonce_hash,
+				$form_id,
+				$consumed_at,
+				$expires_at
+			)
+		);
+		$wpdb->suppress_errors( $previous_suppression );
+
+		if ( false === $inserted || 0 === $inserted ) {
+			// Duplicate token collision or query failure: fail-closed.
+			return false;
+		}
 		return true;
 	}
 }

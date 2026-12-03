@@ -52,10 +52,19 @@ class WPForms extends Abstract_Form_Adapter {
 		}
 
 		// Inject security fields into WPForms frontend output.
-		add_filter( 'wpforms_frontend_output', array( $this, 'filter_frontend_output' ), 20, 2 );
+		add_action( 'wpforms_display_submit_before', array( $this, 'render_submit_fields' ) );
 
 		// Validate submission before processing or notification emails.
-		add_filter( 'wpforms_process_initial_errors', array( $this, 'validate_submission' ), 10, 2 );
+		add_action( 'wpforms_process', array( $this, 'process_submission' ), 10, 3 );
+	}
+
+	public function render_submit_fields( array $form_data ): void {
+		echo $this->render_fields( (string) ( $form_data['id'] ?? '' ) );
+	}
+
+	public function process_submission( array $fields, array $entry, array $form_data ): void {
+		$process = wpforms()->process;
+		$process->errors = $this->validate_submission( $process->errors ?? array(), $form_data );
 	}
 
 	/**

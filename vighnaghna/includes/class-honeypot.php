@@ -192,7 +192,6 @@ class Honeypot {
 						);
 					}
 
-					// No human interaction telemetry -> automated bot filled decoy field.
 					return array(
 						'triggered'         => true,
 						'field'             => sanitize_key( $field ),

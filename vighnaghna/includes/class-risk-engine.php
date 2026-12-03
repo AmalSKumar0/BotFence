@@ -33,6 +33,8 @@ class Risk_Engine {
 	public const SIGNAL_MISSING_TIMING      = 'missing_timing';
 	public const SIGNAL_NEGATIVE_DURATION   = 'negative_duration';
 	public const SIGNAL_FUTURE_TIMESTAMP    = 'future_timestamp';
+	public const SIGNAL_TURNSTILE_FAIL      = 'turnstile_failed';
+	public const SIGNAL_TURNSTILE_MISSING   = 'turnstile_missing';
 
 	/**
 	 * Default risk weights.
@@ -133,11 +135,17 @@ class Risk_Engine {
 	public function evaluate( array $context ): array {
 		$signals     = array();
 		$total_score = 0;
+		$hard_block  = false;
 
-		// 1. Honeypot Signal.
+		$thresholds   = $this->get_thresholds();
+		$block_thresh = $thresholds['block'];
+
+		// 1. Mandatory Hard-Block: Honeypot Trap.
+		// Honeypot triggers CANNOT be overridden by low risk scores or telemetry.
 		if ( ! empty( $context['honeypot_triggered'] ) ) {
-			$points       = $this->get_weight( self::SIGNAL_HONEYPOT );
+			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_HONEYPOT,
 				'name'    => __( 'Honeypot field filled', 'vighnaghna' ),
@@ -150,12 +158,11 @@ class Risk_Engine {
 			);
 		}
 
-		// 2. Token Signal.
+		// 2. Mandatory Hard-Block: Cryptographic Token Integrity.
 		$token_status  = (string) ( $context['token_status'] ?? 'valid' );
 		$timing_status = (string) ( $context['timing_status'] ?? '' );
 
 		if ( 'expired' === $token_status ) {
-			// Expired tokens are treated separately from malicious tampering.
 			$points       = $this->get_weight( self::SIGNAL_EXPIRED_TOKEN );
 			$total_score += $points;
 			$signals[]    = array(
@@ -169,8 +176,9 @@ class Risk_Engine {
 				),
 			);
 		} elseif ( in_array( $token_status, array( 'missing', 'malformed', 'tampered', 'invalid_payload', 'replayed', 'form_mismatch', 'future_timestamp', 'negative_duration' ), true ) ) {
-			$points       = $this->get_weight( self::SIGNAL_INVALID_TOKEN );
+			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_INVALID_TOKEN,
 				'name'    => __( 'Invalid or replayed token', 'vighnaghna' ),
@@ -183,7 +191,17 @@ class Risk_Engine {
 			);
 		}
 
-		// 3. Timing and Submission Velocity Analysis.
+		// 3. Telemetry and Assistive Signals Extraction (before velocity checks).
+		$telemetry             = is_array( $context['telemetry'] ?? null ) ? $context['telemetry'] : array();
+		$mouse_moves           = (int) ( $telemetry['mouse_moves'] ?? -1 );
+		$keystrokes            = (int) ( $telemetry['keystrokes'] ?? -1 );
+		$touches               = (int) ( $telemetry['touches'] ?? -1 );
+		$focus_count           = (int) ( $telemetry['focus_count'] ?? -1 );
+		$paste_count           = (int) ( $telemetry['paste_count'] ?? 0 );
+		$autofill              = ! empty( $telemetry['autofill'] );
+		$is_assistive_or_paste = ( $paste_count > 0 || $autofill || $focus_count > 0 || $keystrokes > 5 );
+
+		// 4. Timing and Submission Velocity Analysis.
 		$has_duration = false;
 		$duration_ms  = null;
 
@@ -198,13 +216,11 @@ class Risk_Engine {
 			$has_duration = true;
 		}
 
-		$thresholds   = $this->get_thresholds();
-		$block_thresh = $thresholds['block'];
-
-		// Case A: Negative duration -> Reject.
+		// Case A: Negative duration -> Mandatory reject.
 		if ( ( $has_duration && $duration_ms < 0 ) || 'negative_duration' === $timing_status || 'negative_duration' === $token_status ) {
 			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_NEGATIVE_DURATION,
 				'name'    => __( 'Negative submission duration', 'vighnaghna' ),
@@ -216,10 +232,11 @@ class Risk_Engine {
 				),
 			);
 		}
-		// Case B: Future timestamp -> Reject.
+		// Case B: Future timestamp -> Mandatory reject.
 		elseif ( 'future_timestamp' === $timing_status || 'future_timestamp' === $token_status ) {
 			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_FUTURE_TIMESTAMP,
 				'name'    => __( 'Future security timestamp', 'vighnaghna' ),
@@ -227,19 +244,19 @@ class Risk_Engine {
 				'details' => __( 'Security verification timestamp is in the future.', 'vighnaghna' ),
 			);
 		}
-		// Case C: Tampered / malformed token or timing data -> Already evaluated in token signal.
+		// Case C: Tampered / malformed / replayed -> already hard-blocked above.
 		elseif ( in_array( $timing_status, array( 'tampered', 'malformed', 'invalid_payload', 'replayed' ), true ) || in_array( $token_status, array( 'tampered', 'malformed', 'invalid_payload', 'replayed' ), true ) ) {
-			// Evaluated in token signal above.
+			// Already hard-blocked above.
 		}
-		// Case D: Expired token -> Already evaluated in token signal.
+		// Case D: Expired token -> already evaluated above.
 		elseif ( 'expired' === $token_status || 'expired' === $timing_status ) {
-			// Evaluated in token signal above.
+			// Already evaluated above.
 		}
-		// Case E: Missing timing data -> High risk; do not treat as valid.
+		// Case E: Missing timing data.
+		// Never conflate missing timing with 0ms instant bot. Flag as high risk without treating as valid.
 		elseif ( ! $has_duration || 'missing' === $timing_status || 'missing' === $token_status ) {
-			// If missing token was already flagged with 100 pts above, avoid redundant score bloat.
 			if ( 'missing' !== $token_status ) {
-				$points       = max( 80, $block_thresh );
+				$points       = max( 60, $block_thresh ); // High risk: missing timing data is not treated as valid.
 				$total_score += $points;
 				$signals[]    = array(
 					'code'    => self::SIGNAL_MISSING_TIMING,
@@ -249,10 +266,11 @@ class Risk_Engine {
 				);
 			}
 		}
-		// Case F: Verified duration = 0 ms -> Block.
+		// Case F: Verified duration = 0 ms -> Mandatory block (impossible for human interaction).
 		elseif ( $duration_ms === 0 ) {
 			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_INSTANT_SUBMISSION,
 				'name'    => __( 'Zero-time submission (instant bot)', 'vighnaghna' ),
@@ -260,37 +278,72 @@ class Risk_Engine {
 				'details' => __( 'Submission duration was measured at 0 ms (impossible for human interaction).', 'vighnaghna' ),
 			);
 		}
-		// Case G: Verified duration between 1–999 ms -> Block.
+		// Case G: Verified duration between 1–999 ms.
+		// Differentiate automated velocity from legitimate assistive autofill.
 		elseif ( $duration_ms >= 1 && $duration_ms <= 999 ) {
-			$points       = 100;
-			$total_score += $points;
-			$signals[]    = array(
-				'code'    => self::SIGNAL_INSTANT_SUBMISSION,
-				'name'    => __( 'Sub-second submission', 'vighnaghna' ),
-				'points'  => $points,
-				'details' => sprintf(
-					/* translators: %d: duration in milliseconds */
-					__( 'Completed in %d ms (sub-second submission; automated velocity).', 'vighnaghna' ),
-					$duration_ms
-				),
-			);
+			$token_age = (float) ( $context['token_age'] ?? 0 );
+			// If user has assistive tool / autofill AND the signed token has aged reasonably (>1.5s), do not hard-block.
+			if ( $is_assistive_or_paste && $token_age >= 1.5 ) {
+				$points       = 15; // Low advisory score; legitimate assistive autofill allowed without challenge.
+				$total_score += $points;
+				$signals[]    = array(
+					'code'    => self::SIGNAL_FAST_SUBMISSION,
+					'name'    => __( 'Fast submission with autofill/assistive input', 'vighnaghna' ),
+					'points'  => $points,
+					'details' => sprintf(
+						/* translators: %d: duration in milliseconds */
+						__( 'Completed in %d ms with browser autofill or paste detected.', 'vighnaghna' ),
+						$duration_ms
+					),
+				);
+			} else {
+				$points       = 100;
+				$total_score += $points;
+				$hard_block   = true;
+				$signals[]    = array(
+					'code'    => self::SIGNAL_INSTANT_SUBMISSION,
+					'name'    => __( 'Sub-second submission', 'vighnaghna' ),
+					'points'  => $points,
+					'details' => sprintf(
+						/* translators: %d: duration in milliseconds */
+						__( 'Completed in %d ms (sub-second submission; automated velocity).', 'vighnaghna' ),
+						$duration_ms
+					),
+				);
+			}
 		}
-		// Case H: Verified duration = 1,000–1,999 ms -> High risk; block at the configured threshold.
+		// Case H: Verified duration = 1,000–1,999 ms.
 		elseif ( $duration_ms >= 1000 && $duration_ms <= 1999 ) {
-			$points       = max( 60, $block_thresh );
-			$total_score += $points;
-			$signals[]    = array(
-				'code'    => self::SIGNAL_FAST_SUBMISSION,
-				'name'    => __( 'High-risk submission velocity', 'vighnaghna' ),
-				'points'  => $points,
-				'details' => sprintf(
-					/* translators: %d: duration in milliseconds */
-					__( 'Completed in %d ms (high risk; under 2 seconds threshold).', 'vighnaghna' ),
-					$duration_ms
-				),
-			);
+			$token_age = (float) ( $context['token_age'] ?? 0 );
+			if ( $is_assistive_or_paste && $token_age >= 2.0 ) {
+				$points       = 15; // Low advisory score; legitimate assistive autofill allowed without challenge.
+				$total_score += $points;
+				$signals[]    = array(
+					'code'    => self::SIGNAL_FAST_SUBMISSION,
+					'name'    => __( 'Fast submission (autofill assistance)', 'vighnaghna' ),
+					'points'  => $points,
+					'details' => sprintf(
+						/* translators: %d: duration in milliseconds */
+						__( 'Completed in %d ms (assistive autofill detected).', 'vighnaghna' ),
+						$duration_ms
+					),
+				);
+			} else {
+				$points       = max( 60, $block_thresh );
+				$total_score += $points;
+				$signals[]    = array(
+					'code'    => self::SIGNAL_FAST_SUBMISSION,
+					'name'    => __( 'High-risk submission velocity', 'vighnaghna' ),
+					'points'  => $points,
+					'details' => sprintf(
+						/* translators: %d: duration in milliseconds */
+						__( 'Completed in %d ms (high risk; under 2 seconds threshold).', 'vighnaghna' ),
+						$duration_ms
+					),
+				);
+			}
 		}
-		// Case I: Valid duration above 2 seconds (>= 2,000 ms) -> Continue normal risk evaluation.
+		// Case I: Valid duration above 2 seconds (>= 2,000 ms) -> standard minimum threshold.
 		else {
 			$elapsed_seconds = (float) ( $duration_ms / 1000.0 );
 			$min_time_limit  = (float) ( get_option( 'vighnaghna_min_submission_time' ) ?: get_option( 'botfence_min_submission_time' ) ?: get_option( 'kl_antispam_min_submission_time', 2.5 ) );
@@ -311,10 +364,11 @@ class Risk_Engine {
 			}
 		}
 
-		// 4. Rate Limiting Signal.
+		// 5. Mandatory Hard-Block: Rate Limiting & Quarantine.
 		if ( ! empty( $context['rate_exceeded'] ) || ! empty( $context['is_quarantined'] ) ) {
-			$points       = $this->get_weight( self::SIGNAL_RATE_LIMIT );
+			$points       = 100;
 			$total_score += $points;
+			$hard_block   = true;
 			$signals[]    = array(
 				'code'    => self::SIGNAL_RATE_LIMIT,
 				'name'    => __( 'Rate limit exceeded', 'vighnaghna' ),
@@ -323,7 +377,67 @@ class Risk_Engine {
 			);
 		}
 
-		// 5. Repeated Message Signal.
+		// 6. Cloudflare Turnstile Verification Signals.
+		$turnstile_status = (string) ( $context['turnstile_status'] ?? '' );
+		$turnstile_strict = ! empty( $context['turnstile_strict'] );
+
+		if ( in_array( $turnstile_status, array( 'timeout', 'outage', 'unconfigured' ), true ) ) {
+			if ( $turnstile_strict ) {
+				$points       = 100;
+				$total_score += $points;
+				$hard_block   = true;
+			} else {
+				// Non-strict mode fails open during provider outages/timeouts with low advisory score.
+				$points       = 20;
+				$total_score += $points;
+			}
+			$signals[] = array(
+				'code'    => self::SIGNAL_TURNSTILE_FAIL,
+				'name'    => __( 'Cloudflare Turnstile verification unavailable', 'vighnaghna' ),
+				'points'  => $points,
+				'details' => sprintf(
+					/* translators: %s: status */
+					__( 'Turnstile validation encountered provider error: %s.', 'vighnaghna' ),
+					sanitize_key( $turnstile_status )
+				),
+			);
+		} elseif ( in_array( $turnstile_status, array( 'fail', 'malformed', 'replayed', 'hostname_mismatch', 'action_mismatch' ), true ) ) {
+			if ( $turnstile_strict ) {
+				$points       = 100;
+				$total_score += $points;
+				$hard_block   = true;
+			} else {
+				$points       = 60;
+				$total_score += $points;
+			}
+			$signals[] = array(
+				'code'    => self::SIGNAL_TURNSTILE_FAIL,
+				'name'    => __( 'Cloudflare Turnstile verification failed', 'vighnaghna' ),
+				'points'  => $points,
+				'details' => sprintf(
+					/* translators: %s: status */
+					__( 'Turnstile validation returned status: %s.', 'vighnaghna' ),
+					sanitize_key( $turnstile_status )
+				),
+			);
+		} elseif ( 'missing' === $turnstile_status ) {
+			if ( $turnstile_strict ) {
+				$points       = 100;
+				$total_score += $points;
+				$hard_block   = true;
+			} else {
+				$points       = 50;
+				$total_score += $points;
+			}
+			$signals[] = array(
+				'code'    => self::SIGNAL_TURNSTILE_MISSING,
+				'name'    => __( 'Missing Cloudflare Turnstile token', 'vighnaghna' ),
+				'points'  => $points,
+				'details' => __( 'Submission did not include required Turnstile token.', 'vighnaghna' ),
+			);
+		}
+
+		// 7. Repeated Message Content Signal.
 		if ( ! empty( $context['repeated_message'] ) ) {
 			$points       = $this->get_weight( self::SIGNAL_REPEATED_MESSAGE );
 			$total_score += $points;
@@ -335,7 +449,7 @@ class Risk_Engine {
 			);
 		}
 
-		// 6. Excessive URLs in content.
+		// 8. Excessive URLs in content.
 		$url_count = (int) ( $context['url_count'] ?? 0 );
 		if ( $url_count > 2 ) {
 			$points       = $this->get_weight( self::SIGNAL_EXCESSIVE_URLS );
@@ -401,19 +515,26 @@ class Risk_Engine {
 			);
 		}
 
-		// Clamp final score between 0 and 100.
-		$final_score = min( 100, max( 0, $total_score ) );
-		$thresholds  = $this->get_thresholds();
-
-		if ( $final_score >= $thresholds['block'] ) {
-			$action  = 'block';
-			$is_spam = true;
-		} elseif ( $final_score >= $thresholds['challenge'] ) {
-			$action  = 'challenge';
-			$is_spam = true;
+		// Mandatory hard blocks cannot be overridden by other signals.
+		if ( $hard_block ) {
+			$final_score = 100;
+			$action      = 'block';
+			$is_spam     = true;
 		} else {
-			$action  = 'allow';
-			$is_spam = false;
+			// Clamp final score between 0 and 100.
+			$final_score = min( 100, max( 0, $total_score ) );
+			$thresholds  = $this->get_thresholds();
+
+			if ( 'expired' === $token_status || $final_score >= $thresholds['block'] ) {
+				$action  = 'block';
+				$is_spam = true;
+			} elseif ( $final_score >= $thresholds['challenge'] ) {
+				$action  = 'challenge';
+				$is_spam = true;
+			} else {
+				$action  = 'allow';
+				$is_spam = false;
+			}
 		}
 
 		return array(

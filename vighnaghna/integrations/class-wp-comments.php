@@ -58,7 +58,16 @@ class WP_Comments extends Abstract_Form_Adapter {
 		add_action( 'comment_form_logged_in_after', array( $this, 'render_comment_fields' ), 20 );
 
 		// Intercept and validate comment submissions before database insertion.
-		add_filter( 'preprocess_comment', array( $this, 'validate_comment' ), 1, 1 );
+		add_filter( 'pre_comment_approved', array( $this, 'filter_approval' ), 10, 2 );
+	}
+
+	/** Preserve the existing moderation decision when verification succeeds. */
+	public function filter_approval( $approved, array $commentdata ) {
+		if ( is_wp_error( $approved ) || in_array( $approved, array( 'spam', 'trash' ), true ) ) {
+			return $approved;
+		}
+		$result = $this->validate_comment( $commentdata );
+		return is_wp_error( $result ) ? $result : $approved;
 	}
 
 	/**

@@ -5,7 +5,7 @@
  * Zero-dependency client script for behavior telemetry, dynamic token refresh on cached pages,
  * and universal form builder protection.
  *
- * @version 1.0.2
+ * @version 1.0.6
  */
 (function() {
 	'use strict';
@@ -75,8 +75,12 @@
 
 	window.addEventListener('change', function(e) {
 		recordFirstInteraction();
-		if (e.target && (e.target.matches && e.target.matches(':-webkit-autofill') || e.target.getAttribute('autocomplete'))) {
-			autofillDetected = true;
+		if (e.target && e.target.matches) {
+			try {
+				if (e.target.matches(':autofill, :-webkit-autofill')) autofillDetected = true;
+			} catch (err) {
+				// Some browsers do not implement autofill selectors.
+			}
 		}
 	}, { passive: true });
 
@@ -186,6 +190,7 @@
 		form.__botFenceProtected = true;
 		form.__klProtected = true;
 		prepareForm(form);
+		refreshFormToken(form);
 
 		form.addEventListener('submit', function(e) {
 			var telemetryVal = collectTelemetry(e);
@@ -207,15 +212,7 @@
 		var forms = document.querySelectorAll('form');
 		for (var i = 0; i < forms.length; i++) {
 			var f = forms[i];
-			var method = (f.getAttribute('method') || 'GET').toUpperCase();
-			if (
-				method === 'POST' ||
-				f.querySelector('.vighnaghna-token') ||
-				f.querySelector('.botfence-token') ||
-				f.querySelector('.kl-anti-spam-token') ||
-				f.classList.contains('wpcf7-form') ||
-				f.classList.contains('wpforms-form')
-			) {
+			if (f.querySelector(tokenSelector)) {
 				attachFormSubmitHandler(f);
 			}
 		}
@@ -225,72 +222,128 @@
 	 * Refreshes tokens for cached pages.
 	 */
 	function refreshTokensForCachedPage() {
-		var tokenInputs = document.querySelectorAll(
-			'input.vighnaghna-token, input[name="vighnaghna_token"], ' +
-			'input.botfence-token, input[name="botfence_token"], ' +
-			'input.kl-anti-spam-token, input[name="kl_anti_spam_token"]'
-		);
-		if (tokenInputs.length === 0) return;
+		var forms = document.querySelectorAll('form');
+		for (var i = 0; i < forms.length; i++) {
+			if (forms[i].querySelector(tokenSelector)) refreshFormToken(forms[i]);
+		}
+	}
 
-		var requestUrl = config.restUrl + 'token';
+	var tokenSelector = 'input[name="vighnaghna_token"], input[name="botfence_token"], input[name="kl_anti_spam_token"]';
 
-		var xhr = new XMLHttpRequest();
-		xhr.open('GET', requestUrl, true);
-		xhr.setRequestHeader('X-WP-Nonce', config.nonce || '');
+	var tokenStates = new WeakMap();
+	var tokenMaturityMs = Math.max(1000, (Number(config.minTime) || 2.5) * 1000);
 
-		xhr.onload = function() {
-			if (xhr.status >= 200 && xhr.status < 300) {
-				try {
-					var response = JSON.parse(xhr.responseText);
-					if (response && response.token) {
-						for (var j = 0; j < tokenInputs.length; j++) {
-							tokenInputs[j].value = response.token;
-						}
-					}
-				} catch (err) {
-					// Failover to existing token.
+	function refreshFormToken(form, afterSubmission) {
+		var tokenInputs = form.querySelectorAll(tokenSelector);
+		if (!tokenInputs.length) return;
+
+		var state = tokenStates.get(form);
+		if (!state) {
+			state = { pending: false, renewAt: 0, timer: null };
+			tokenStates.set(form, state);
+		}
+		if (state.pending) return;
+		clearTimeout(state.timer);
+		state.pending = true;
+
+		var formId = tokenInputs[0].getAttribute('data-form-id') || 'cached_page';
+		var requestUrl = new URL(config.restTokenUrl || config.restUrl + 'token', document.baseURI);
+		requestUrl.searchParams.set('form_id', formId);
+
+		function scheduleRenewal(delay) {
+			state.pending = false;
+			state.renewAt = Date.now() + delay;
+			state.timer = setTimeout(function() {
+				if (form.isConnected && !document.hidden) refreshFormToken(form);
+			}, delay);
+		}
+
+		function applyToken(data) {
+			if (!data || typeof data.token !== 'string' || !data.token) return false;
+			var lifetimeMs = ((data.expires_at - data.timestamp) || Number(config.tokenLifetime) || 600) * 1000;
+			var renewalDelay = lifetimeMs - Math.min(lifetimeMs / 2, tokenMaturityMs + 10000);
+
+			function replaceToken() {
+				// Form builders can replace the inputs without replacing the whole form.
+				var currentInputs = form.querySelectorAll(tokenSelector);
+				for (var i = 0; i < currentInputs.length; i++) {
+					currentInputs[i].value = data.token;
 				}
+				scheduleRenewal(renewalDelay);
+			}
+
+			// Give a scheduled replacement time to satisfy server-side timing checks.
+			if (state.renewAt && !afterSubmission) {
+				var maturityDelay = Math.min(tokenMaturityMs, lifetimeMs / 4);
+				renewalDelay -= maturityDelay;
+				setTimeout(replaceToken, maturityDelay);
 			} else {
-				fallbackAjaxRefresh(tokenInputs);
+				replaceToken();
 			}
-		};
+			return true;
+		}
 
-		xhr.onerror = function() {
-			fallbackAjaxRefresh(tokenInputs);
-		};
-
-		xhr.send();
-	}
-
-	function fallbackAjaxRefresh(tokenInputs) {
-		if (!config.ajaxUrl) return;
-		var xhr = new XMLHttpRequest();
-		xhr.open('POST', config.ajaxUrl, true);
-		xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-		xhr.onload = function() {
-			if (xhr.status >= 200 && xhr.status < 300) {
-				try {
-					var response = JSON.parse(xhr.responseText);
-					if (response && response.success && response.data && response.data.token) {
-						for (var j = 0; j < tokenInputs.length; j++) {
-							tokenInputs[j].value = response.data.token;
-						}
+		function requestToken(method, url, body, readToken, onFailure) {
+			var xhr = new XMLHttpRequest();
+			xhr.open(method, url, true);
+			xhr.timeout = 5000;
+			if (body) xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+			xhr.onload = function() {
+				if (xhr.status >= 200 && xhr.status < 300) {
+					try {
+						if (applyToken(readToken(JSON.parse(xhr.responseText)))) return;
+					} catch (err) {
+						// Try the fallback if a cache or proxy returned an unexpected payload.
 					}
-				} catch (e) {}
+				}
+				onFailure();
+			};
+			xhr.onerror = xhr.ontimeout = onFailure;
+			xhr.send(body);
+		}
+
+		function retryLater() {
+			scheduleRenewal(30000);
+		}
+
+		requestToken('GET', requestUrl, null, function(response) { return response; }, function() {
+			if (!config.ajaxUrl) {
+				retryLater();
+				return;
 			}
-		};
-		xhr.send('action=vighnaghna_refresh_token&nonce=' + encodeURIComponent(config.nonce || ''));
+			var body = 'action=vighnaghna_refresh_token&form_id=' + encodeURIComponent(formId);
+			requestToken('POST', config.ajaxUrl, body, function(response) {
+				return response && response.success ? response.data : null;
+			}, retryLater);
+		});
 	}
+
+	// CF7 keeps the same form on the page after an AJAX response.
+	document.addEventListener('wpcf7submit', function(e) {
+		var form = e.target.nodeName === 'FORM' ? e.target : e.target.querySelector('form');
+		if (form && form.__vighnaghnaProtected) refreshFormToken(form, true);
+	});
+
+	document.addEventListener('visibilitychange', function() {
+		if (document.hidden) return;
+		var forms = document.querySelectorAll('form');
+		for (var i = 0; i < forms.length; i++) {
+			var state = tokenStates.get(forms[i]);
+			if (state && Date.now() >= state.renewAt) refreshFormToken(forms[i]);
+		}
+	});
+
+	window.addEventListener('pageshow', function(e) {
+		if (e.persisted) refreshTokensForCachedPage();
+	});
 
 	// Initialize on DOMContentLoaded.
 	if (document.readyState === 'loading') {
 		document.addEventListener('DOMContentLoaded', function() {
 			scanAndProtectForms();
-			refreshTokensForCachedPage();
 		});
 	} else {
 		scanAndProtectForms();
-		refreshTokensForCachedPage();
 	}
 
 	// Also observe dynamically inserted forms.
@@ -301,12 +354,14 @@
 				for (var n = 0; n < added.length; n++) {
 					var node = added[n];
 					if (node.nodeType === 1) {
-						if (node.nodeName === 'FORM') {
+						if (node.nodeName === 'FORM' && node.querySelector(tokenSelector)) {
 							attachFormSubmitHandler(node);
+						} else if (node.closest && node.closest('form') && node.closest('form').querySelector(tokenSelector)) {
+							attachFormSubmitHandler(node.closest('form'));
 						} else if (node.querySelectorAll) {
 							var nested = node.querySelectorAll('form');
 							for (var k = 0; k < nested.length; k++) {
-								attachFormSubmitHandler(nested[k]);
+								if (nested[k].querySelector(tokenSelector)) attachFormSubmitHandler(nested[k]);
 							}
 						}
 					}

@@ -85,6 +85,12 @@ class ContactForm7RegressionTest extends TestCase {
 		parent::tearDown();
 	}
 
+	public function test_form_identity_comes_from_the_resolved_contact_form(): void {
+		$_POST['_wpcf7'] = '123';
+		$adapter = new Contact_Form_7();
+		$this->assertSame( '456', $adapter->get_cf7_form_id( new WPCF7_ContactForm( '456' ) ) );
+	}
+
 	/**
 	 * Helper: Creates a valid CF7 test submission payload with customer telemetry.
 	 */

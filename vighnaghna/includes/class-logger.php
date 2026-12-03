@@ -19,6 +19,7 @@ class Logger {
 	/**
 	 * Records a form submission verification result to the database.
 	 *
+	 * Authoritative timestamps are stored in UTC.
 	 * Does NOT store sensitive personal data or form field contents.
 	 *
 	 * @param array<string, mixed> $entry Log entry attributes.
@@ -29,25 +30,167 @@ class Logger {
 
 		$table = Database::get_logs_table();
 
+		// Authoritative UTC timestamp.
+		$created_at = ! empty( $entry['created_at'] ) && is_string( $entry['created_at'] )
+			? $entry['created_at']
+			: gmdate( 'Y-m-d H:i:s' );
+
+		// Nullable interaction duration. Never replace unavailable duration with zero.
+		$submission_time = null;
+		if ( array_key_exists( 'submission_time', $entry ) && null !== $entry['submission_time'] && '' !== $entry['submission_time'] ) {
+			$submission_time = (float) $entry['submission_time'];
+		} elseif ( array_key_exists( 'interaction_duration', $entry ) && null !== $entry['interaction_duration'] && '' !== $entry['interaction_duration'] ) {
+			$submission_time = (float) $entry['interaction_duration'];
+		}
+
+		// Nullable signed-token age in seconds.
+		$token_age = null;
+		if ( array_key_exists( 'token_age', $entry ) && null !== $entry['token_age'] && '' !== $entry['token_age'] ) {
+			$token_age = (float) $entry['token_age'];
+		}
+
+		$timing_status    = sanitize_key( (string) ( $entry['timing_status'] ?? 'unknown' ) );
+		$turnstile_result = sanitize_key( (string) ( $entry['turnstile_result'] ?? 'disabled' ) );
+		$mail_status      = sanitize_key( (string) ( $entry['mail_status'] ?? 'sent' ) );
+
 		$data = array(
-			'created_at'      => current_time( 'mysql', true ),
-			'form_type'       => sanitize_text_field( (string) ( $entry['form_type'] ?? 'generic' ) ),
-			'form_id'         => sanitize_text_field( (string) ( $entry['form_id'] ?? '' ) ),
-			'risk_score'      => max( 0, min( 100, (int) ( $entry['risk_score'] ?? 0 ) ) ),
-			'action_taken'    => sanitize_key( (string) ( $entry['action_taken'] ?? 'allow' ) ),
-			'reasons'         => wp_json_encode( $entry['reasons'] ?? array() ),
-			'ip_hash'         => sanitize_text_field( (string) ( $entry['ip_hash'] ?? '' ) ),
-			'masked_ip'       => sanitize_text_field( (string) ( $entry['masked_ip'] ?? '' ) ),
-			'user_agent'      => substr( sanitize_text_field( (string) ( $entry['user_agent'] ?? '' ) ), 0, 255 ),
-			'submission_time' => (float) ( $entry['submission_time'] ?? 0 ),
-			'is_spam'         => ! empty( $entry['is_spam'] ) ? 1 : 0,
+			'created_at'       => $created_at,
+			'form_type'        => sanitize_text_field( (string) ( $entry['form_type'] ?? 'generic' ) ),
+			'form_id'          => sanitize_text_field( (string) ( $entry['form_id'] ?? '' ) ),
+			'risk_score'       => max( 0, min( 100, (int) ( $entry['risk_score'] ?? 0 ) ) ),
+			'action_taken'     => sanitize_key( (string) ( $entry['action_taken'] ?? 'allow' ) ),
+			'reasons'          => wp_json_encode( $entry['reasons'] ?? array() ),
+			'ip_hash'          => sanitize_text_field( (string) ( $entry['ip_hash'] ?? '' ) ),
+			'masked_ip'        => sanitize_text_field( (string) ( $entry['masked_ip'] ?? '' ) ),
+			'user_agent'       => substr( sanitize_text_field( (string) ( $entry['user_agent'] ?? '' ) ), 0, 255 ),
+			'submission_time'  => $submission_time,
+			'token_age'        => $token_age,
+			'timing_status'    => ! empty( $timing_status ) ? $timing_status : 'unknown',
+			'turnstile_result' => ! empty( $turnstile_result ) ? $turnstile_result : 'disabled',
+			'mail_status'      => ! empty( $mail_status ) ? $mail_status : 'sent',
+			'is_spam'          => ! empty( $entry['is_spam'] ) ? 1 : 0,
 		);
 
-		$format = array( '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%f', '%d' );
+		$format = array( '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', null !== $submission_time ? '%f' : null, null !== $token_age ? '%f' : null, '%s', '%s', '%s', '%d' );
+		// Filter out null formats for nullable fields if supported by db layer.
+		$clean_format = array_filter( $format, static function( $f ) { return null !== $f; } );
 
-		$res = $wpdb->insert( $table, $data, $format ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+		$res = $wpdb->insert( $table, $data ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 
 		return $res ? (int) $wpdb->insert_id : 0;
+	}
+
+	/**
+	 * Timezone-aware parser: parses a UTC date string into DateTimeImmutable.
+	 *
+	 * Does NOT assume the local server timezone.
+	 *
+	 * @param string $datetime_str Datetime string.
+	 * @return \DateTimeImmutable
+	 */
+	public static function parse_utc( string $datetime_str ): \DateTimeImmutable {
+		// If string contains explicit timezone indicator, use it.
+		if ( str_ends_with( $datetime_str, 'Z' ) || str_contains( $datetime_str, '+' ) || str_contains( $datetime_str, 'UTC' ) ) {
+			return new \DateTimeImmutable( $datetime_str );
+		}
+
+		return new \DateTimeImmutable( $datetime_str, new \DateTimeZone( 'UTC' ) );
+	}
+
+	/**
+	 * Converts an authoritative UTC timestamp to Indian Standard Time (Asia/Kolkata).
+	 *
+	 * Preserves explicit IST label.
+	 *
+	 * @param string $utc_datetime Authoritative UTC datetime string.
+	 * @param string $format       Date format string.
+	 * @return string Formatted IST datetime with timezone label.
+	 */
+	public static function to_ist( string $utc_datetime, string $format = 'Y-m-d H:i:s' ): string {
+		try {
+			$dt_utc = self::parse_utc( $utc_datetime );
+			$dt_ist = $dt_utc->setTimezone( new \DateTimeZone( 'Asia/Kolkata' ) );
+			return $dt_ist->format( $format ) . ' IST';
+		} catch ( \Throwable $e ) {
+			return $utc_datetime . ' (Unknown TZ)';
+		}
+	}
+
+	/**
+	 * Converts an authoritative UTC timestamp to any target timezone with daylight-saving support.
+	 *
+	 * @param string $utc_datetime Authoritative UTC datetime string.
+	 * @param string $target_tz    Target PHP timezone identifier (e.g., 'America/New_York', 'Europe/London').
+	 * @param string $format       Date format string.
+	 * @return string Formatted datetime with target timezone identifier.
+	 */
+	public static function convert_tz( string $utc_datetime, string $target_tz = 'Asia/Kolkata', string $format = 'Y-m-d H:i:s' ): string {
+		try {
+			$dt_utc    = self::parse_utc( $utc_datetime );
+			$tz_obj    = new \DateTimeZone( $target_tz );
+			$dt_target = $dt_utc->setTimezone( $tz_obj );
+			return $dt_target->format( $format ) . ' ' . $dt_target->format( 'T' );
+		} catch ( \Throwable $e ) {
+			return $utc_datetime;
+		}
+	}
+
+	/**
+	 * Returns timezone-aware formatted representation for display in admin and exports.
+	 *
+	 * @param string $utc_datetime Authoritative UTC timestamp.
+	 * @return array{utc: string, ist: string, relative: string, epoch: int}
+	 */
+	public static function format_display( string $utc_datetime ): array {
+		try {
+			$dt_utc   = self::parse_utc( $utc_datetime );
+			$dt_ist   = $dt_utc->setTimezone( new \DateTimeZone( 'Asia/Kolkata' ) );
+			$epoch    = $dt_utc->getTimestamp();
+			$relative = human_time_diff( $epoch, time() ) . ' ' . __( 'ago', 'vighnaghna' );
+
+			return array(
+				'utc'      => $dt_utc->format( 'Y-m-d H:i:s' ) . ' UTC',
+				'ist'      => $dt_ist->format( 'Y-m-d H:i:s' ) . ' IST',
+				'relative' => $relative,
+				'epoch'    => $epoch,
+			);
+		} catch ( \Throwable $e ) {
+			return array(
+				'utc'      => $utc_datetime . ' (Legacy/Unknown)',
+				'ist'      => 'Unknown',
+				'relative' => 'Unknown',
+				'epoch'    => 0,
+			);
+		}
+	}
+
+	/**
+	 * Updates the reviewed spam status of an audit log entry.
+	 *
+	 * @param int  $log_id  Log record ID.
+	 * @param bool $is_spam 1 for confirmed spam, 0 for legitimate human.
+	 * @return bool True on success.
+	 */
+	public function mark_reviewed_spam( int $log_id, bool $is_spam ): bool {
+		global $wpdb;
+
+		if ( $log_id <= 0 ) {
+			return false;
+		}
+
+		$table   = Database::get_logs_table();
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$updated = $wpdb->update(
+			$table,
+			array(
+				'is_spam' => $is_spam ? 1 : 0,
+			),
+			array( 'id' => $log_id ),
+			array( '%d' ),
+			array( '%d' )
+		);
+
+		return false !== $updated;
 	}
 
 	/**

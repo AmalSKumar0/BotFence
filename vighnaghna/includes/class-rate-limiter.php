@@ -86,9 +86,12 @@ class Rate_Limiter {
 		if ( isset( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
 			$forwarded = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) );
 			$ip_list   = explode( ',', $forwarded );
-			foreach ( $ip_list as $raw_ip ) {
+			foreach ( array_reverse( $ip_list ) as $raw_ip ) {
 				$candidate = trim( $raw_ip );
-				if ( filter_var( $candidate, FILTER_VALIDATE_IP ) ) {
+				if ( ! filter_var( $candidate, FILTER_VALIDATE_IP ) ) {
+					return $remote_addr;
+				}
+				if ( ! $this->is_trusted_proxy( $candidate ) ) {
 					return $candidate;
 				}
 			}
@@ -146,6 +149,9 @@ class Rate_Limiter {
 		}
 
 		list( $subnet, $bits ) = explode( '/', $range, 2 );
+		if ( ! ctype_digit( $bits ) ) {
+			return false;
+		}
 		$bits = (int) $bits;
 
 		if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) && filter_var( $subnet, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
@@ -374,9 +380,14 @@ class Rate_Limiter {
 			}
 		}
 
+		// Rate-limit exceedances and active quarantines are mandatory hard blocks.
+		if ( $rate_exceeded ) {
+			$accumulated_risk = max( 100, $accumulated_risk );
+		}
+
 		return array(
-			'allowed'          => ( $accumulated_risk < 60 ),
-			'is_quarantined'   => false,
+			'allowed'          => ( ! $rate_exceeded && ! $is_quarantined && $accumulated_risk < 60 ),
+			'is_quarantined'   => $is_quarantined,
 			'rate_exceeded'    => $rate_exceeded,
 			'repeated_message' => $repeated_message,
 			'risk_points'      => $accumulated_risk,

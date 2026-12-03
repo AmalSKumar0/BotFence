@@ -5,19 +5,19 @@ Tags: anti-spam, captcha, spam protection, form security, forms
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.1
-Stable tag: 1.0.2
+Stable tag: 1.0.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Lightweight, invisible anti-spam protection for WordPress forms. No CAPTCHA, no external requests.
+Lightweight, invisible anti-spam protection for WordPress forms. Local checks by default, with optional Cloudflare Turnstile verification.
 
 == Description ==
 
-**Vighnaghna** (विघ्नघ्न — *Destroyer of Obstacles*) is a lightweight, privacy-focused WordPress security plugin designed to eliminate automated form spam, bot submissions, and abusive requests without visual puzzles, CAPTCHA challenges, or external third-party requests.
+**Vighnaghna** (विघ्नघ्न — *Destroyer of Obstacles*) is a lightweight, privacy-focused WordPress security plugin designed to eliminate automated form spam, bot submissions, and abusive requests using local checks by default.
 
 **Tagline:** *Intelligent Form Protection. Invisible to Your Visitors.*
 
-Built by **Amal S Kumar** ([amalskumar.dev](https://amalskumar.dev)), Vighnaghna operates autonomously on your server. It secures Contact Form 7, WPForms, Fluent Forms, Gravity Forms, Formidable Forms, Ninja Forms, Elementor Pro Forms, WooCommerce checkout and registration, and native WordPress comments without transmitting data outside your website.
+Built by **Amal S Kumar** ([amalskumar.dev](https://amalskumar.dev)), Vighnaghna operates autonomously on your server. It secures Contact Form 7, WPForms, Fluent Forms, Gravity Forms, Formidable Forms, Ninja Forms, Elementor Pro Forms, WooCommerce checkout and registration, and native WordPress comments using your configured checks.
 
 ### Core Protection Layers
 
@@ -29,7 +29,7 @@ Built by **Amal S Kumar** ([amalskumar.dev](https://amalskumar.dev)), Vighnaghna
 * **Multi-Signal Risk Scoring:** Server-side engine evaluating composite scores (0–100) with fully configurable point weights for headless browsers, synthetic events, honeypot traps, and rate thresholds.
 * **Multi-Tier Rate Limiting:** Per-IP, per-minute, and per-hour frequency controls with temporary quarantine blocks.
 * **Executive Security Dashboard:** Live hero counter showing spams blocked till now, time-windowed threat analytics (today, 7 days, 30 days), form-by-form protection breakdown, and interactive simulator.
-* **Privacy & GDPR Compliance:** Zero third-party API calls, zero tracking cookies, zero external telemetry, masked visitor IP addresses, and no retention of personal form content.
+* **Privacy & GDPR Compliance:** Local verification by default, masked visitor IP addresses, and no retention of personal form content.
 
 ### Universal Compatibility
 
@@ -54,7 +54,7 @@ Built by **Amal S Kumar** ([amalskumar.dev](https://amalskumar.dev)), Vighnaghna
 == Frequently Asked Questions ==
 
 = Does this require an external API key or third-party service? =
-No. Vighnaghna is 100% self-hosted and autonomous. All cryptographic signing, risk scoring, and rate limiting execute entirely on your WordPress server. No external requests are made.
+The default protection runs on your WordPress server. If you enable Cloudflare Turnstile and configure its keys, protected forms load a widget from challenges.cloudflare.com. The server sends Cloudflare the widget response, secret key and visitor IP address for verification. See the [Cloudflare privacy policy](https://www.cloudflare.com/privacypolicy/) and [service terms](https://www.cloudflare.com/terms/).
 
 = Will this work with page caching plugins? =
 Yes. On cached pages, the client script asynchronously fetches a fresh token via `/wp-json/vighnaghna/v1/token` upon visitor arrival before form submission occurs.
@@ -63,13 +63,13 @@ Yes. On cached pages, the client script asynchronously fetches a fresh token via
 Vighnaghna uses a safe IP comparison policy. It records IP telemetry for diagnostic logs without strictly rejecting legitimate submissions if a mobile carrier or proxy switches IP addresses between page load and submission.
 
 = What happens when a user leaves a form open for a long time? =
-If a token expires, Vighnaghna handles it gracefully. It applies a low diagnostic risk weight and presents a clear, user-friendly prompt to refresh and retry, ensuring genuine users are not misclassified as malicious spammers.
+Vighnaghna renews verification tokens automatically while the form page is visible. Contact Form 7 also receives a fresh token after each AJAX submission so visitors can submit again without reloading the page.
 
 = Does this block screen readers or assistive technologies? =
 No. Honeypot decoy fields use standard accessibility attributes (`aria-hidden="true"`, `tabindex="-1"`) and off-screen positioning so assistive devices safely skip them. Users without JavaScript can also complete an accessible fallback challenge.
 
 = Is Vighnaghna compliant with WordPress.org Plugin Directory guidelines? =
-Yes. Vighnaghna is licensed under GPLv2 or later, makes zero external network requests, avoids modifying WordPress core options (like `active_plugins`), properly enqueues all scripts and styles, uses standard WordPress APIs, and secures all administrative actions with nonces and capability checks.
+Yes. Vighnaghna is licensed under GPLv2 or later, avoids modifying WordPress core options (like `active_plugins`), properly enqueues all scripts and styles, uses standard WordPress APIs, and secures all administrative actions with nonces and capability checks.
 
 == Screenshots ==
 
@@ -80,6 +80,12 @@ Yes. Vighnaghna is licensed under GPLv2 or later, makes zero external network re
 5. Interactive threat simulator and diagnostic test runner.
 
 == Changelog ==
+
+= 1.0.6 =
+* Upgrade database tables automatically when an active installation updates.
+* Renew verification tokens on long-lived form pages and after Contact Form 7 AJAX submissions.
+* Use the same token lifetime for issuance and validation, including the 60-second setting.
+* Includes optional Cloudflare Turnstile verification and expanded submission diagnostics.
 
 = 1.0.2 =
 * Fix: Enforce strict millisecond timing verification and mandatory blocking policy for zero-time and sub-second bot submissions.
